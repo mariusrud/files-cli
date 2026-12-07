@@ -155,14 +155,64 @@ fn a_folder_cannot_go_inside_itself() {
     assert_eq!(h.names("alpha"), ["inner", "one.txt", "two.txt"]);
 }
 
-#[test]
-fn a_paste_onto_a_taken_name_skips_it_for_now() {
-    let mut h = harness(|r| tree(r, &["a/same.txt", "a/other.txt", "b/same.txt"]), "a");
+/// `a/` and `b/` both hold `other.txt` and `same.txt`; everything in `a` is copied into `b`, and
+/// the first clash (other.txt) is on screen.
+fn clash() -> Harness {
+    let mut h = harness(|r| tree(r, &["a/other.txt", "a/same.txt", "b/other.txt", "b/same.txt"]), "a");
     h.keys([ch('a'), ch('c'), ch('h'), ch('j'), ch('V')]);
-    h.settle();
-    assert_eq!(h.names("b"), ["other.txt", "same.txt"]);
-    assert_eq!(std::fs::read_to_string(h.root.join("b/same.txt")).unwrap(), "b/same.txt", "not replaced");
+    h.until("the dialog", |h| h.screen().contains("other.txt is already in"));
+    h
+}
+
+fn content(h: &Harness, rel: &str) -> String {
+    std::fs::read_to_string(h.root.join(rel)).unwrap()
+}
+
+#[test]
+fn a_clash_asks_and_keep_both_is_the_default() {
+    let mut h = clash();
+    let s = h.screen();
+    assert!(s.contains("Keep both") && s.contains("Replace") && s.contains("Skip"), "{s}");
+    assert!(s.contains("Apply to all"), "{s}");
+    assert_eq!(h.app.hints().iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["enter", "←/→", "a", "esc"]);
+    h.keys([key(KeyCode::Enter)]); // Keep both
+    h.until("the second clash", |h| h.screen().contains("same.txt is already in"));
+    h.keys([key(KeyCode::Right), key(KeyCode::Right), key(KeyCode::Enter)]).settle(); // Skip
+    assert_eq!(h.names("b"), ["other 2.txt", "other.txt", "same.txt"]);
+    assert_eq!(content(&h, "b/other 2.txt"), "a/other.txt");
+    assert_eq!(content(&h, "b/other.txt"), "b/other.txt", "kept");
+    assert_eq!(content(&h, "b/same.txt"), "b/same.txt", "skipped");
     assert!(status(&mut h).contains("skipped same.txt"), "{}", status(&mut h));
+    assert!(h.host().is_empty(), "nothing trashed");
+}
+
+#[test]
+fn replace_to_all_sends_each_old_item_to_the_trash() {
+    let mut h = clash();
+    h.keys([key(KeyCode::Right), ch('a')]);
+    assert!(h.screen().contains("[x] Apply to all"), "{}", h.screen());
+    h.keys([key(KeyCode::Enter)]).settle();
+    assert!(!h.screen().contains("is already in"), "asked once");
+    assert_eq!(h.names("b"), ["other.txt", "same.txt"]);
+    assert_eq!(content(&h, "b/other.txt"), "a/other.txt");
+    assert_eq!(content(&h, "b/same.txt"), "a/same.txt");
+    assert_eq!(h.host(), [format!("trash:{}", h.path("b/other.txt")), format!("trash:{}", h.path("b/same.txt"))]);
+}
+
+#[test]
+fn skip_to_all_and_esc_skip() {
+    let mut h = clash();
+    h.keys([key(KeyCode::Esc)]); // this one
+    h.until("the second clash", |h| h.screen().contains("same.txt is already in"));
+    h.keys([key(KeyCode::Esc)]).settle();
+    assert_eq!(content(&h, "b/other.txt"), "b/other.txt");
+    assert_eq!(content(&h, "b/same.txt"), "b/same.txt");
+    // Skip, to all: one question for two clashes.
+    h.keys([ch('V')]);
+    h.until("the dialog", |h| h.screen().contains("other.txt is already in"));
+    h.keys([key(KeyCode::Left), ch('l'), ch('l'), ch('a'), key(KeyCode::Enter)]).settle();
+    assert_eq!(h.names("b"), ["other.txt", "same.txt"]);
+    assert!(status(&mut h).contains("skipped other.txt, same.txt"), "{}", status(&mut h));
 }
 
 #[test]

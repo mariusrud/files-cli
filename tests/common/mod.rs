@@ -42,6 +42,9 @@ pub struct Fakes {
     pub pasteboard_delay: Mutex<Duration>,
     /// While set, a copy hangs after its first chunk, deaf to cancel: a crashed or wedged copy.
     pub stall: AtomicBool,
+    /// While set, a download gives up with this error, as `LocalFs::download` does when the content
+    /// doesn't arrive in time.
+    pub download_fails: Mutex<Option<String>>,
     /// What the fake Spotlight has indexed; each query is recorded in `host` as `spotlight:<name>`.
     pub spotlight: Mutex<Vec<PathBuf>>,
 }
@@ -100,6 +103,9 @@ impl Fs for FakeFs {
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         LocalFs.create_dir(path)
+    }
+    fn create_file(&self, path: &Path) -> io::Result<()> {
+        LocalFs.create_file(path)
     }
     fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
         // `guard_io`: reading a placeholder fails rather than downloading it.
@@ -176,6 +182,9 @@ impl Fs for FakeFs {
     }
     fn download(&self, path: &Path) -> anyhow::Result<()> {
         self.record("download", path)?;
+        if let Some(e) = self.0.download_fails.lock().unwrap().clone() {
+            anyhow::bail!(e);
+        }
         self.0.dataless.lock().unwrap().remove(path);
         self.0.downloaded.lock().unwrap().insert(path.to_path_buf());
         Ok(())
@@ -213,10 +222,13 @@ pub fn harness(make: impl FnOnce(&Path), start: &str) -> Harness {
 
 /// `harness`, with the fakes set up (slow or private folders) before the app's first listing.
 pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fakes)) -> Harness {
-    // Not tempdir()'s default `.tmp…`: a dot name is hidden in its own parent column.
-    let dir = tempfile::Builder::new().prefix("files-test").tempdir().unwrap();
+    // The scratch folder sits alone in a private folder: its parent column is listed first thing,
+    // and the shared temp folder can hold 100,000+ entries (`tui.rs::the_scratch_folders_parent_holds_only_it`).
+    // Named, not tempdir()'s `.tmp…`: a dot name is hidden in its own parent column.
+    let dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("files-test");
+    std::fs::create_dir(&root).unwrap();
     make(&root);
     let fakes = Arc::new(Fakes::default());
     fake(&fakes);

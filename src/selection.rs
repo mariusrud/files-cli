@@ -30,6 +30,12 @@ impl Selection {
         self.paths.clear();
         self.anchor = None;
     }
+    /// An item was renamed: it stays selected under its new name.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        if self.paths.remove(from) {
+            self.paths.insert(to.to_path_buf());
+        }
+    }
     fn toggle(&mut self, p: PathBuf) {
         if !self.paths.remove(&p) {
             self.paths.insert(p);

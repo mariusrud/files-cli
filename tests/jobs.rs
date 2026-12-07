@@ -130,7 +130,7 @@ fn remove_temp_refuses_anything_but_a_temp_name() {
 
 #[test]
 fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
-    use files::jobs::{Event, Job, Jobs, Resolution};
+    use files::jobs::{Answer, Event, Job, Jobs, Resolution};
     use std::sync::{Arc, Mutex};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -141,7 +141,7 @@ fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
     let log = asked.clone();
     let ask = Arc::new(move |item: &std::path::Path, taken: &std::path::Path| {
         log.lock().unwrap().push((item.to_path_buf(), taken.to_path_buf()));
-        Resolution::Skip
+        Answer::once(Resolution::Skip)
     });
     let (tx, events) = std::sync::mpsc::channel::<Event>();
     let report = Arc::new(move |e| {
@@ -166,4 +166,24 @@ fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
     assert_eq!(std::fs::read_dir(root.join("dest")).unwrap().count(), 1, "no temp left");
     let msg = out.iter().filter_map(|o| o.message.clone()).collect::<Vec<_>>().join(" | ");
     assert!(msg.contains("skipped big.bin"), "{msg}");
+}
+
+#[test]
+fn a_placeholder_that_does_not_download_fails_the_copy_clearly_and_is_never_read() {
+    let mut h = harness_with(
+        |r| tree(r, &["cloud/a.txt", "here/"]),
+        "cloud",
+        |f| *f.download_fails.lock().unwrap() = Some("still downloading after 120 s".into()),
+    );
+    h.fakes.dataless.lock().unwrap().insert(h.root.join("cloud/a.txt"));
+    h.fakes.reads.lock().unwrap().clear(); // the preview's look, before it was marked
+    h.keys([ch('c'), ch('h'), ch('j'), ch('V')]).settle();
+    assert_eq!(h.host(), vec![format!("download:{}", h.path("cloud/a.txt"))]);
+    assert!(
+        !h.fakes.reads.lock().unwrap().contains(&h.root.join("cloud/a.txt")),
+        "not read while online only: {:?}",
+        h.fakes.reads.lock().unwrap()
+    );
+    assert!(h.names("here").is_empty(), "nothing left: {:?}", h.names("here"));
+    assert!(status(&mut h).contains("failed: a.txt: still downloading after 120 s"), "{}", status(&mut h));
 }

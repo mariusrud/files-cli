@@ -377,3 +377,13 @@ fn the_terminal_cursor_sits_on_the_highlighted_row() {
     assert_eq!(p.y, 2);
     assert_eq!(p.x, 24, "the current column starts a fifth of the way across");
 }
+
+/// The scratch folder's parent column is the first thing every test lists. It must be a private
+/// folder, not the shared temp folder (`$TMPDIR` held 150,000 entries when every job test hit
+/// its 10 s wait at once: each harness was listing and sorting it).
+#[test]
+fn the_scratch_folders_parent_holds_only_it() {
+    let h = harness(sample, "");
+    let parent = h.root.parent().unwrap();
+    assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1, "{}", parent.display());
+}

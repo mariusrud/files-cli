@@ -15,8 +15,9 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 - `src/fs.rs`: `Fs`, the one seam between the app and the Mac (disk, open, reveal…), and `LocalFs`.
 - `src/actions.rs`: `ACTIONS`, the single table behind key bindings and help. `src/menu.rs`: the Enter menu and
   the key bar (`App::hints`).
-- `src/jobs.rs`: `Jobs`, background copies and moves (and 06's trash), reached only through its channels;
-  `Worker::on_conflict` is where 06's paste-conflict dialog plugs in. `src/selection.rs`: the selection, by path.
+- `src/jobs.rs`: `Jobs`, background copies, moves and trashing, reached only through its channels; every name
+  clash goes through `Worker::on_conflict` to the app's conflict dialog. `src/selection.rs`: the selection, by path.
+- `src/ops.rs`: rename, new folder and file, `D` and `e`, and the dialogs (name prompt, Trash confirm, conflict).
   `src/clipboard.rs`: the app's clipboard, paste and `C`.
 - `src/app.rs` (state, keys, listing off the UI thread), `src/ui.rs` (drawing), `src/tui.rs` (terminal loop).
 - `src/listing.rs`: what a listing shows: natural order, the sorts `t` cycles and their field, hidden files, the
@@ -36,6 +37,9 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
   renamed into place, swept on the next start if a run dies; `tests/jobs.rs`.
 - Tests drive the app with keys on a scratch folder and read the screen; the Mac-only parts of `Fs` are fakes
   that record, so tests never open apps (`tests/common/mod.rs`).
+- Nothing is deleted permanently: the user's items go to the Trash, with Put Back
+  (`docs/adr/2026-12-07_trash-through-the-system-call.md`; `tests/smoke.rs`). A Replace trashes the old item only
+  once the new one is complete.
 - Cloud placeholders are never read: `docs/adr/2026-12-07_cloud-placeholders-never-read.md`;
   `tests/preview.rs::a_cloud_placeholder_is_never_read`. Content search refuses to run without the I/O guard
   (`find::rg`; `tests/grep_guard.rs`).

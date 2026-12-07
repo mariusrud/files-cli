@@ -16,4 +16,5 @@ This file holds only `files`'s own choices.
 
 ## Menu only
 
-Open with… and Quick Look have no key: Finder's Quick Look key, `space`, is selection here.
+Open with… and Quick Look have no key: Finder's Quick Look key, `space`, is selection here. New file has none
+either: `n` is the contract's new folder.
