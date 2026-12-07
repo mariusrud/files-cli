@@ -127,3 +127,36 @@ fn remove_temp_refuses_anything_but_a_temp_name() {
     assert!(LocalFs.remove_temp(&dir.path().join("notes.md")).is_err());
     assert!(keep.join("a.txt").exists() && dir.path().join("notes.md").exists(), "both untouched");
 }
+
+#[test]
+fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
+    use files::jobs::{Job, Jobs, Resolution};
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    big(&root);
+    let fakes = Arc::new(Fakes::default());
+    fakes.stall.store(true, Ordering::SeqCst);
+    let asked = Arc::new(Mutex::new(vec![]));
+    let log = asked.clone();
+    let ask = Arc::new(move |item: &std::path::Path, taken: &std::path::Path| {
+        log.lock().unwrap().push((item.to_path_buf(), taken.to_path_buf()));
+        Resolution::Skip
+    });
+    let mut jobs = Jobs::with_conflicts(Arc::new(FakeFs(fakes.clone())), root.join("journal"), ask);
+    jobs.start(Job::Copy { items: vec![root.join("big.bin")], dest: root.join("dest") });
+    let t = Instant::now();
+    while std::fs::read_dir(root.join("dest")).unwrap().count() == 0 {
+        assert!(t.elapsed() < Duration::from_secs(10), "no temp file");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Someone else takes the name while the copy runs.
+    std::fs::write(root.join("dest/big.bin"), "theirs").unwrap();
+    fakes.stall.store(false, Ordering::SeqCst);
+    let out = jobs.wait();
+    assert_eq!(*asked.lock().unwrap(), [(root.join("big.bin"), root.join("dest/big.bin"))]);
+    assert_eq!(std::fs::read_to_string(root.join("dest/big.bin")).unwrap(), "theirs", "not replaced");
+    assert_eq!(std::fs::read_dir(root.join("dest")).unwrap().count(), 1, "no temp left");
+    let msg = out.iter().filter_map(|o| o.message.clone()).collect::<Vec<_>>().join(" | ");
+    assert!(msg.contains("skipped big.bin"), "{msg}");
+}

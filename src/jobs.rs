@@ -47,10 +47,19 @@ impl Job {
 }
 
 /// What a paste does with an item whose name is already taken in the destination.
+///
+/// Every name clash in a job, whether found before the copy starts or at the final rename (taken
+/// while the copy ran), goes through `Worker::on_conflict`, which asks the job's `Ask`. Ticket 06's
+/// conflict dialog plugs in there: its `Ask` sends the question to the app as an event with a reply
+/// channel and waits, on this job's thread, for the person's choice (Keep both, Replace, Skip,
+/// apply to all). Until then every conflict is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
     Skip,
 }
+
+/// Answers a name clash: the item being pasted and the path that is taken.
+pub type Ask = Arc<dyn Fn(&Path, &Path) -> Resolution + Send + Sync>;
 
 /// A running job as the app shows it.
 pub struct JobView {
@@ -88,9 +97,14 @@ pub struct Jobs {
 impl Jobs {
     /// Starts the dispatcher; the first job it runs sweeps what earlier runs left in `journal_dir`.
     pub fn new(fs: Arc<dyn Fs>, journal_dir: PathBuf) -> Jobs {
+        Jobs::with_conflicts(fs, journal_dir, Arc::new(|_: &Path, _: &Path| Resolution::Skip))
+    }
+
+    /// `new`, with `ask` answering every name clash (see `Resolution`).
+    pub fn with_conflicts(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask) -> Jobs {
         let (tx, cmds) = channel();
         let (events, rx) = channel();
-        std::thread::spawn(move || dispatch(fs, journal_dir, cmds, events));
+        std::thread::spawn(move || dispatch(fs, journal_dir, ask, cmds, events));
         let mut jobs = Jobs { tx, rx, next: SWEEP, running: vec![] };
         jobs.start(Job::Sweep);
         jobs
@@ -152,7 +166,7 @@ impl Jobs {
     }
 }
 
-fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, cmds: Receiver<Cmd>, events: Sender<Event>) {
+fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, cmds: Receiver<Cmd>, events: Sender<Event>) {
     let journal = Arc::new(Journal::open(journal_dir));
     let mut flags: HashMap<Id, Weak<AtomicBool>> = HashMap::new();
     for cmd in cmds {
@@ -161,7 +175,14 @@ fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, cmds: Receiver<Cmd>, events: 
             Cmd::Start(id, job) => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 flags.insert(id, Arc::downgrade(&cancel));
-                let w = Worker { id, fs: fs.clone(), journal: journal.clone(), cancel, events: events.clone() };
+                let w = Worker {
+                    id,
+                    fs: fs.clone(),
+                    journal: journal.clone(),
+                    ask: ask.clone(),
+                    cancel,
+                    events: events.clone(),
+                };
                 std::thread::spawn(move || {
                     let o = w.run(job);
                     let _ = w.events.send(Event::Done(id, o));
@@ -180,6 +201,7 @@ struct Worker {
     id: Id,
     fs: Arc<dyn Fs>,
     journal: Arc<Journal>,
+    ask: Ask,
     cancel: Arc<AtomicBool>,
     events: Sender<Event>,
 }
@@ -204,11 +226,16 @@ impl Worker {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// The seam ticket 06's conflict dialog plugs into: it will ask the app (an event, then the
-    /// answer back on this job's channel) and add Keep both and Replace. Today every conflict is
-    /// skipped.
-    fn on_conflict(&self, _item: &Path, _taken: &Path) -> Resolution {
-        Resolution::Skip
+    /// The one place a name clash is answered (see `Resolution`).
+    fn on_conflict(&self, item: &Path, taken: &Path) -> Resolution {
+        (self.ask)(item, taken)
+    }
+
+    /// A clash found mid-job, by a rename that would have replaced `target`.
+    fn clash(&self, item: &Path, target: &Path) -> Did {
+        match self.on_conflict(item, target) {
+            Resolution::Skip => Did::Skipped,
+        }
     }
 
     fn paste(&self, items: &[PathBuf], dest: &Path, moving: bool) -> Outcome {
@@ -281,7 +308,7 @@ impl Worker {
         if self.fs.volume(item)? == self.fs.volume(dest)? {
             return match self.fs.rename(item, target) {
                 Ok(()) => Ok(Did::Done),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Did::Skipped),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(self.clash(item, target)),
                 Err(e) => Err(e.into()),
             };
         }
@@ -300,8 +327,8 @@ impl Worker {
         let did = match result {
             Ok(()) if !self.cancelled() => match self.fs.rename(&temp, target) {
                 Ok(()) => Ok(Did::Done),
-                // Taken while we copied: the conflict seam's answer is skip.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Did::Skipped),
+                // Taken while we copied.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(self.clash(item, target)),
                 Err(e) => Err(e.into()),
             },
             Ok(()) => Ok(Did::Cancelled),
