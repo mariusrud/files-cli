@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
 use crate::app::{App, Listing, Overlay, SettingsView};
+use crate::find;
 use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::listing;
 use crate::menu::{self, MenuView};
@@ -47,6 +48,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
         Some(Overlay::Jobs { sel }) => draw_jobs(f, app, *sel, area),
         Some(Overlay::Settings(v)) => draw_settings(f, app, v, area),
+        Some(Overlay::Find(v)) => draw_find(f, v, area),
         None => cursor,
     };
     if let Some(p) = cursor {
@@ -462,4 +464,53 @@ fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Opti
     lines.push(Line::from(help).fg(DIM));
     f.render_widget(Paragraph::new(lines), inner);
     cursor
+}
+
+/// The find: the query on top, then results (or searching, no matches, an error).
+fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> {
+    let r = popup(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4));
+    f.render_widget(Clear, r);
+    let title = match v.mode {
+        find::Mode::Spotlight => " Find by name · Spotlight ".to_string(),
+        find::Mode::Walk => format!(" Find by name · walking {} ", tilde(&v.root)),
+        find::Mode::Contents => format!(" Search contents · {} ", tilde(&v.root)),
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let prompt = format!(" > {}", v.query);
+    let mut lines = vec![Line::from(prompt.clone()).bold()];
+    let iw = inner.width as usize;
+    let room = (inner.height as usize).saturating_sub(2);
+    match &v.results {
+        _ if v.searching => lines.push(Line::from(" searching…").fg(DIM)),
+        None if v.is_path() => lines.push(Line::from(" Enter goes there").fg(DIM)),
+        None => lines.push(Line::from(" Enter searches · a / or ~ path jumps there").fg(DIM)),
+        Some(Err(e)) => lines.push(Line::from(format!(" {e}")).fg(WARN)),
+        Some(Ok(found)) if found.is_empty() => {
+            let more = if v.mode == find::Mode::Spotlight { " · f walks this folder's tree" } else { "" };
+            lines.push(Line::from(format!(" No matches{more}")).fg(DIM));
+        }
+        Some(Ok(found)) => {
+            let cut = if found.len() >= find::MAX { format!(" (first {})", find::MAX) } else { String::new() };
+            lines.push(Line::from(format!(" {} found{cut}", found.len())).fg(DIM));
+            let off = (v.sel + 1).saturating_sub(room);
+            for (i, x) in found.iter().enumerate().skip(off).take(room) {
+                let text = truncate(&format!(" {}", find::label(x, &v.root)), iw);
+                let style =
+                    if i == v.sel && !v.editing { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+                lines.push(Line::from(Span::styled(
+                    format!("{text}{}", " ".repeat(iw.saturating_sub(text.width()))),
+                    style,
+                )));
+            }
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    if v.editing {
+        Some(Position::new(inner.x + prompt.width().min(iw) as u16, inner.y))
+    } else {
+        let off = (v.sel + 1).saturating_sub(room);
+        Some(Position::new(inner.x, inner.y + 2 + (v.sel - off) as u16))
+    }
 }

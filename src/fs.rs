@@ -7,6 +7,7 @@ use std::io::{self, Read};
 use std::os::macos::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
 /// What a row is. A symlink is the kind of its target, with `link` set; a broken link is `Other`.
@@ -111,6 +112,24 @@ pub fn guard_io() -> io::Result<()> {
     if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+unsafe extern "C" {
+    fn getiopolicy_np(iotype: i32, scope: i32) -> i32;
+}
+
+/// Whether `guard_io` holds in this process: content search refuses to run without it.
+pub fn io_guarded() -> bool {
+    let policy = unsafe { getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS) };
+    policy == IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+}
+
+/// A line content search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub path: PathBuf,
+    pub line: u64,
+    pub text: String,
+}
+
 fn dataless(m: &std::fs::Metadata) -> bool {
     m.st_flags() & SF_DATALESS != 0
 }
@@ -159,6 +178,17 @@ pub trait Fs: Send + Sync {
     fn download(&self, path: &Path) -> anyhow::Result<()>;
     /// Removes a cloud file's downloaded copy, leaving a placeholder, and checks that it held.
     fn evict(&self, path: &Path) -> anyhow::Result<()>;
+    /// Spotlight's find by name across the disk: names containing `name`. Stops early when
+    /// `stop` is set.
+    fn spotlight(&self, name: &str, stop: &AtomicBool) -> anyhow::Result<Vec<PathBuf>>;
+    /// A walk of `root`'s tree for names containing `name`, hidden and gitignored paths included:
+    /// what Spotlight skips (dotfiles, Google Drive). Metadata only.
+    fn walk(&self, root: &Path, name: &str, stop: &AtomicBool) -> Vec<PathBuf> {
+        crate::find::walk(root, name, stop)
+    }
+    /// Lines containing `text` in files under `root`, never reading a cloud placeholder: ripgrep
+    /// runs under the I/O guard, and a placeholder's per-file error is dropped.
+    fn grep(&self, root: &Path, text: &str, stop: &AtomicBool) -> anyhow::Result<Vec<Hit>>;
 
     // ---- for jobs (`jobs.rs`) and the clipboard ----
 
@@ -426,6 +456,14 @@ impl Fs for LocalFs {
             anyhow::bail!("it didn't hold: Google Drive downloaded it again; try again in a few seconds");
         }
         Ok(())
+    }
+
+    fn spotlight(&self, name: &str, stop: &AtomicBool) -> anyhow::Result<Vec<PathBuf>> {
+        crate::find::mdfind(name, stop)
+    }
+
+    fn grep(&self, root: &Path, text: &str, stop: &AtomicBool) -> anyhow::Result<Vec<Hit>> {
+        crate::find::rg(root, text, stop)
     }
 }
 

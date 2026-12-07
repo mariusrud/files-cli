@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod app;
 pub mod clipboard;
+pub mod find;
 pub mod fs;
 pub mod jobs;
 pub mod listing;
