@@ -8,6 +8,7 @@ use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action, Action::*};
 use crate::app::{App, Overlay};
+use crate::fs::Cloud;
 
 /// The menu on one item: a row, or the open folder itself when it is empty.
 pub struct MenuView {
@@ -25,6 +26,8 @@ pub const ITEM_MENU: &[(Action, &str)] = &[
     (Reveal, "Reveal in Finder"),
     (OpenWith, "Open with…"),
     (QuickLook, "Quick Look"),
+    (Download, "Download"),
+    (RemoveDownload, "Remove download"),
 ];
 
 pub fn label(a: Action) -> &'static str {
@@ -39,7 +42,17 @@ impl App {
             None => (self.cwd.clone(), false),
         };
         let title = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-        let rows = ITEM_MENU.iter().map(|(a, _)| *a).filter(|a| go_in || *a != Enter).collect();
+        let cloud = self.cloud(&target);
+        let rows = ITEM_MENU
+            .iter()
+            .map(|(a, _)| *a)
+            .filter(|a| match a {
+                Enter => go_in,
+                Download => cloud == Cloud::Placeholder,
+                RemoveDownload => cloud == Cloud::Downloaded,
+                _ => true,
+            })
+            .collect();
         self.overlay = Some(Overlay::Menu(MenuView { target, title, rows, sel: 0 }));
     }
 
@@ -96,7 +109,11 @@ impl App {
         if self.has_forward() {
             h.push(("L", "forward"));
         }
-        h.extend([("o", "open"), ("O", "reveal"), ("q", "quit")]);
+        h.extend([("o", "open"), ("O", "reveal")]);
+        if self.selected().is_some() {
+            h.push(("i", if self.info { "preview" } else { "info" }));
+        }
+        h.push(("q", "quit"));
         h.truncate(7);
         h.push(("?", "keys"));
         h
