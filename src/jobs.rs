@@ -20,9 +20,6 @@ use crate::fs::{Fs, TEMP_MARK, is_temp};
 
 pub type Id = u64;
 
-/// The start-up sweep is always the first job; the jobs list leaves it out.
-const SWEEP: Id = 1;
-
 /// A job to run.
 #[derive(Debug, Clone)]
 pub enum Job {
@@ -32,6 +29,8 @@ pub enum Job {
     Move { items: Vec<PathBuf>, dest: PathBuf },
     /// Removes temp items a dead run left behind. Queued once, at start.
     Sweep,
+    /// Puts text (`C`'s paths) on the macOS pasteboard, off the UI thread: `pbcopy` can wait.
+    Pasteboard { text: String },
 }
 
 impl Job {
@@ -41,8 +40,14 @@ impl Job {
             Job::Copy { items, dest } => ("Copy", items, dest),
             Job::Move { items, dest } => ("Move", items, dest),
             Job::Sweep => return "Clear leftover temp files".into(),
+            Job::Pasteboard { .. } => return "Copy the path".into(),
         };
         format!("{verb} {} to {}", count_or_name(items), name_of(dest))
+    }
+
+    /// Whether the jobs list shows it: housekeeping and quick jobs stay out of it.
+    fn listed(&self) -> bool {
+        matches!(self, Job::Copy { .. } | Job::Move { .. })
     }
 }
 
@@ -67,6 +72,7 @@ pub struct JobView {
     pub label: String,
     /// The latest progress, e.g. "big.bin 45%"; empty until the first report.
     pub progress: String,
+    listed: bool,
 }
 
 /// A finished job: what to tell the user and which folders to list afresh.
@@ -105,7 +111,7 @@ impl Jobs {
         let (tx, cmds) = channel();
         let (events, rx) = channel();
         std::thread::spawn(move || dispatch(fs, journal_dir, ask, cmds, events));
-        let mut jobs = Jobs { tx, rx, next: SWEEP, running: vec![] };
+        let mut jobs = Jobs { tx, rx, next: 1, running: vec![] };
         jobs.start(Job::Sweep);
         jobs
     }
@@ -113,7 +119,7 @@ impl Jobs {
     pub fn start(&mut self, job: Job) -> Id {
         let id = self.next;
         self.next += 1;
-        self.running.push(JobView { id, label: job.label(), progress: String::new() });
+        self.running.push(JobView { id, label: job.label(), progress: String::new(), listed: job.listed() });
         let _ = self.tx.send(Cmd::Start(id, job));
         id
     }
@@ -123,9 +129,9 @@ impl Jobs {
         let _ = self.tx.send(Cmd::Cancel(id));
     }
 
-    /// Running jobs, oldest first, without the start-up sweep.
+    /// Running jobs, oldest first, without the unlisted ones (the start-up sweep, the pasteboard).
     pub fn running(&self) -> impl Iterator<Item = &JobView> {
-        self.running.iter().filter(|j| j.id != SWEEP)
+        self.running.iter().filter(|j| j.listed)
     }
 
     /// Takes progress and results without waiting.
@@ -219,6 +225,11 @@ impl Worker {
             Job::Copy { items, dest } => self.paste(&items, &dest, false),
             Job::Move { items, dest } => self.paste(&items, &dest, true),
             Job::Sweep => self.journal.sweep(&*self.fs),
+            // Success keeps the "Copied …" the app showed at once; only a failure says more.
+            Job::Pasteboard { text } => Outcome {
+                message: self.fs.set_pasteboard(&text).err().map(|e| format!("Couldn't copy the path: {e:#}")),
+                touched: vec![],
+            },
         }
     }
 

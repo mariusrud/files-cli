@@ -168,10 +168,25 @@ fn a_paste_onto_a_taken_name_skips_it_for_now() {
 #[test]
 fn shift_c_copies_the_path_to_the_pasteboard() {
     let mut h = harness(sample, "");
-    h.keys([ch('j'), ch('C')]);
+    h.keys([ch('j'), ch('C')]).settle();
     assert_eq!(h.host(), vec![format!("pasteboard:{}", h.path("beta"))]);
-    h.keys([ch(' '), ch(' '), ch('C')]);
+    h.keys([ch(' '), ch(' '), ch('C')]).settle();
     assert_eq!(h.host().last().unwrap(), &format!("pasteboard:{}\n{}", h.path("beta"), h.path("gamma")));
+}
+
+#[test]
+fn shift_c_answers_at_once_while_the_pasteboard_is_slow() {
+    use std::time::{Duration, Instant};
+    let mut h = harness(sample, "");
+    *h.fakes.pasteboard_delay.lock().unwrap() = Duration::from_millis(300);
+    h.keys([ch('j')]);
+    let t = Instant::now();
+    h.keys_now([ch('C')]);
+    assert!(t.elapsed() < Duration::from_millis(100), "C waited on the pasteboard: {:?}", t.elapsed());
+    assert!(status(&mut h).contains(&format!("Copied {}", h.path("beta"))), "{}", status(&mut h));
+    h.settle();
+    assert_eq!(h.host(), vec![format!("pasteboard:{}", h.path("beta"))]);
+    assert!(status(&mut h).contains("Copied"), "the message stays: {}", status(&mut h));
 }
 
 #[test]
@@ -211,6 +226,6 @@ fn the_enter_menu_copies_cuts_and_copies_the_path() {
     h.keys([ch('x')]);
     assert!(status(&mut h).contains("1 cut"));
     // On an empty folder the menu is the folder's own: C copies its path.
-    h.keys([ch('k'), ch('l'), key(KeyCode::Enter), ch('C')]);
+    h.keys([ch('k'), ch('l'), key(KeyCode::Enter), ch('C')]).settle();
     assert_eq!(h.host(), vec![format!("pasteboard:{}", h.path("gamma"))]);
 }

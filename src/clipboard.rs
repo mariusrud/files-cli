@@ -67,11 +67,10 @@ impl App {
 
     pub(crate) fn copy_paths(&mut self, items: Vec<PathBuf>) {
         let text = items.iter().map(|p| tilde(p)).collect::<Vec<_>>().join("\n");
-        self.message = Some(match self.fs.set_pasteboard(&text) {
-            Ok(()) if items.len() == 1 => format!("Copied {text}"),
-            Ok(()) => format!("Copied {} paths", items.len()),
-            Err(e) => format!("Couldn't copy the path: {e:#}"),
-        });
+        self.message =
+            Some(if items.len() == 1 { format!("Copied {text}") } else { format!("Copied {} paths", items.len()) });
+        // `pbcopy` can wait on the pasteboard: a job, so the keys keep answering.
+        self.jobs.start(Job::Pasteboard { text });
     }
 
     /// What the status line says the clipboard holds: "2 copied", "1 cut".

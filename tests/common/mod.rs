@@ -30,6 +30,8 @@ pub struct Fakes {
     pub dataless: Mutex<HashSet<PathBuf>>,
     /// A pause after each chunk a copy writes, so a test can catch it midway.
     pub chunk_delay: Mutex<Duration>,
+    /// How long putting text on the pasteboard takes (`pbcopy` waiting on a busy pasteboard).
+    pub pasteboard_delay: Mutex<Duration>,
     /// While set, a copy hangs after its first chunk, deaf to cancel: a crashed or wedged copy.
     pub stall: AtomicBool,
 }
@@ -107,6 +109,7 @@ impl Fs for FakeFs {
         Ok(())
     }
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
+        std::thread::sleep(*self.0.pasteboard_delay.lock().unwrap());
         self.0.host.lock().unwrap().push(format!("pasteboard:{text}"));
         Ok(())
     }
