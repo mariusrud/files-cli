@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use files::app::App;
-use files::fs::{Entry, Fs, ListError, LocalFs};
+use files::fs::{Cloud, Entry, Fs, ListError, LocalFs, Meta};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+pub use ratatui::style::Color;
 
 #[derive(Default)]
 pub struct Fakes {
@@ -25,10 +26,16 @@ pub struct Fakes {
     pub slow: Mutex<HashMap<PathBuf, Duration>>,
     /// Folders macOS privacy blocks.
     pub private: Mutex<HashSet<PathBuf>>,
+    /// Cloud placeholders (online only): their rows and metadata say `dataless`.
+    pub dataless: Mutex<HashSet<PathBuf>>,
+    /// Cloud files whose content is here (Remove download applies).
+    pub downloaded: Mutex<HashSet<PathBuf>>,
+    /// Every file whose content was read, in order.
+    pub reads: Mutex<Vec<PathBuf>>,
+    /// Folders whose size takes this long to compute.
+    pub slow_size: Mutex<HashMap<PathBuf, Duration>>,
     /// Folders that are a second volume: a move into or out of one is across volumes.
     pub volumes: Mutex<Vec<PathBuf>>,
-    /// Cloud placeholders: copying one records `download:<path>`.
-    pub dataless: Mutex<HashSet<PathBuf>>,
     /// A pause after each chunk a copy writes, so a test can catch it midway.
     pub chunk_delay: Mutex<Duration>,
     /// How long putting text on the pasteboard takes (`pbcopy` waiting on a busy pasteboard).
@@ -47,7 +54,12 @@ impl Fs for FakeFs {
         if self.0.private.lock().unwrap().contains(dir) {
             return Err(ListError::Privacy);
         }
-        LocalFs.list(dir)
+        let mut v = LocalFs.list(dir)?;
+        let dataless = self.0.dataless.lock().unwrap();
+        for e in &mut v {
+            e.dataless = dataless.contains(&dir.join(&e.name));
+        }
+        Ok(v)
     }
     fn is_dir(&self, path: &Path) -> bool {
         LocalFs.is_dir(path)
@@ -67,6 +79,11 @@ impl Fs for FakeFs {
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         self.record("quick_look", path)
     }
+    fn stat(&self, path: &Path) -> Option<Entry> {
+        let mut e = LocalFs.stat(path)?;
+        e.dataless = self.0.dataless.lock().unwrap().contains(path);
+        Some(e)
+    }
     fn volume(&self, path: &Path) -> io::Result<u64> {
         LocalFs.volume(path)?;
         let second = self.0.volumes.lock().unwrap().iter().any(|v| path.starts_with(v));
@@ -83,9 +100,11 @@ impl Fs for FakeFs {
         LocalFs.create_dir(path)
     }
     fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
+        // `guard_io`: reading a placeholder fails rather than downloading it.
         if self.0.dataless.lock().unwrap().contains(from) {
-            self.record("download", from).unwrap();
+            return Err(io::Error::from_raw_os_error(libc::EDEADLK));
         }
+        self.0.reads.lock().unwrap().push(from.to_path_buf());
         let delay = *self.0.chunk_delay.lock().unwrap();
         LocalFs.copy_file(from, to, &mut |done, total| {
             while self.0.stall.load(Ordering::SeqCst) {
@@ -109,6 +128,40 @@ impl Fs for FakeFs {
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
         std::thread::sleep(*self.0.pasteboard_delay.lock().unwrap());
         self.0.host.lock().unwrap().push(format!("pasteboard:{text}"));
+        Ok(())
+    }
+    fn meta(&self, path: &Path) -> io::Result<Meta> {
+        let mut m = LocalFs.meta(path)?;
+        m.cloud = if self.0.dataless.lock().unwrap().contains(path) {
+            Cloud::Placeholder
+        } else if self.0.downloaded.lock().unwrap().contains(path) {
+            Cloud::Downloaded
+        } else {
+            Cloud::Local
+        };
+        Ok(m)
+    }
+    fn read_head(&self, path: &Path, max: usize) -> io::Result<Vec<u8>> {
+        // Recorded before anything else, so a read of a placeholder can't go unseen.
+        self.0.reads.lock().unwrap().push(path.to_path_buf());
+        LocalFs.read_head(path, max)
+    }
+    fn dir_size(&self, path: &Path) -> u64 {
+        if let Some(d) = self.0.slow_size.lock().unwrap().get(path).copied() {
+            std::thread::sleep(d);
+        }
+        LocalFs.dir_size(path)
+    }
+    fn download(&self, path: &Path) -> anyhow::Result<()> {
+        self.record("download", path)?;
+        self.0.dataless.lock().unwrap().remove(path);
+        self.0.downloaded.lock().unwrap().insert(path.to_path_buf());
+        Ok(())
+    }
+    fn evict(&self, path: &Path) -> anyhow::Result<()> {
+        self.record("evict", path)?;
+        self.0.downloaded.lock().unwrap().remove(path);
+        self.0.dataless.lock().unwrap().insert(path.to_path_buf());
         Ok(())
     }
 }
@@ -222,6 +275,28 @@ impl Harness {
             .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The foreground colour of the first cell where `needle` starts on screen.
+    pub fn fg_of(&mut self, needle: &str) -> Option<Color> {
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| files::ui::draw(f, &mut self.app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let row: Vec<String> = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            let line = row.concat();
+            if let Some(byte) = line.find(needle) {
+                // Cells are one symbol each; count symbols up to the byte offset.
+                let mut x = 0;
+                let mut acc = 0;
+                while acc < byte {
+                    acc += row[x].len();
+                    x += 1;
+                }
+                return Some(buf[(x as u16, y)].fg);
+            }
+        }
+        None
     }
 
     /// The highlighted row's name, `-` for none.

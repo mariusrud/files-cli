@@ -1,7 +1,8 @@
 //! Background jobs: copies and moves (and, from ticket 06, trashing). The app reaches them only
-//! through `Jobs`, a handle over two channels: commands go to a dispatcher thread, which runs each
-//! job on its own worker thread, and progress and results come back as events the app polls
-//! between keys. Nothing here runs on the UI thread.
+//! through `Jobs`: commands go over a channel to a dispatcher thread, which runs each job on its own
+//! worker thread, and progress and results come back as `Event`s through the app's `Report` (the
+//! app's one channel of finished background work), which the app hands to `Jobs::accept`. Nothing
+//! here runs on the UI thread.
 //!
 //! A copy is written under a hidden temp name in the destination and renamed into place only once
 //! complete, so a cancelled, failed or crashed copy never leaves a half-written item under the real
@@ -12,9 +13,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use crate::fs::{Fs, TEMP_MARK, is_temp};
 
@@ -87,31 +87,34 @@ enum Cmd {
     Cancel(Id),
 }
 
-enum Event {
+/// What a job reports, from its own thread; the app passes each to `Jobs::accept`.
+pub enum Event {
     Progress(Id, String),
     Done(Id, Outcome),
+}
+
+/// Where jobs send their events: the app wraps them into its own channel.
+pub type Report = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// The answer until ticket 06's dialog: every clash is skipped.
+pub fn skip_all() -> Ask {
+    Arc::new(|_: &Path, _: &Path| Resolution::Skip)
 }
 
 /// The app's handle on the jobs.
 pub struct Jobs {
     tx: Sender<Cmd>,
-    rx: Receiver<Event>,
     next: Id,
     running: Vec<JobView>,
 }
 
 impl Jobs {
     /// Starts the dispatcher; the first job it runs sweeps what earlier runs left in `journal_dir`.
-    pub fn new(fs: Arc<dyn Fs>, journal_dir: PathBuf) -> Jobs {
-        Jobs::with_conflicts(fs, journal_dir, Arc::new(|_: &Path, _: &Path| Resolution::Skip))
-    }
-
-    /// `new`, with `ask` answering every name clash (see `Resolution`).
-    pub fn with_conflicts(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask) -> Jobs {
+    /// `ask` answers every name clash (see `Resolution`); `report` carries every event.
+    pub fn new(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, report: Report) -> Jobs {
         let (tx, cmds) = channel();
-        let (events, rx) = channel();
-        std::thread::spawn(move || dispatch(fs, journal_dir, ask, cmds, events));
-        let mut jobs = Jobs { tx, rx, next: 1, running: vec![] };
+        std::thread::spawn(move || dispatch(fs, journal_dir, ask, cmds, report));
+        let mut jobs = Jobs { tx, next: 1, running: vec![] };
         jobs.start(Job::Sweep);
         jobs
     }
@@ -134,29 +137,13 @@ impl Jobs {
         self.running.iter().filter(|j| j.listed)
     }
 
-    /// Takes progress and results without waiting.
-    pub fn poll(&mut self) -> Vec<Outcome> {
-        let mut done = vec![];
-        while let Ok(e) = self.rx.try_recv() {
-            done.extend(self.accept(e));
-        }
-        done
+    /// Whether no job is running, unlisted ones included.
+    pub fn idle(&self) -> bool {
+        self.running.is_empty()
     }
 
-    /// Waits for every running job (tests, and nothing else).
-    pub fn wait(&mut self) -> Vec<Outcome> {
-        let mut done = vec![];
-        while !self.running.is_empty() {
-            match self.rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(e) => done.extend(self.accept(e)),
-                Err(RecvTimeoutError::Timeout) => panic!("a job still running after 10 s"),
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        done
-    }
-
-    fn accept(&mut self, e: Event) -> Option<Outcome> {
+    /// Takes in one event; a finished job's outcome comes back.
+    pub fn accept(&mut self, e: Event) -> Option<Outcome> {
         match e {
             Event::Progress(id, p) => {
                 if let Some(j) = self.running.iter_mut().find(|j| j.id == id) {
@@ -172,7 +159,7 @@ impl Jobs {
     }
 }
 
-fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, cmds: Receiver<Cmd>, events: Sender<Event>) {
+fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, cmds: Receiver<Cmd>, report: Report) {
     let journal = Arc::new(Journal::open(journal_dir));
     let mut flags: HashMap<Id, Weak<AtomicBool>> = HashMap::new();
     for cmd in cmds {
@@ -187,11 +174,11 @@ fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, cmds: Receiver<Cmd>
                     journal: journal.clone(),
                     ask: ask.clone(),
                     cancel,
-                    events: events.clone(),
+                    report: report.clone(),
                 };
                 std::thread::spawn(move || {
                     let o = w.run(job);
-                    let _ = w.events.send(Event::Done(id, o));
+                    (w.report)(Event::Done(id, o));
                 });
             }
             Cmd::Cancel(id) => {
@@ -209,7 +196,7 @@ struct Worker {
     journal: Arc<Journal>,
     ask: Ask,
     cancel: Arc<AtomicBool>,
-    events: Sender<Event>,
+    report: Report,
 }
 
 /// One item's result within a paste.
@@ -359,15 +346,22 @@ impl Worker {
         if self.cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        let real_dir = self.fs.stat(from).is_some_and(|e| e.is_dir() && !e.link);
+        let at = self.fs.stat(from);
+        let real_dir = at.as_ref().is_some_and(|e| e.is_dir() && !e.link);
         if !real_dir {
             let name = name_of(from);
+            // A cloud placeholder: reading it would fail (`fs::guard_io`), so it downloads first,
+            // as Finder's copy does (ADR 2026-12-07_cloud-placeholders-never-read).
+            if at.is_some_and(|e| e.dataless && !e.link) {
+                (self.report)(Event::Progress(self.id, format!("{name} downloading")));
+                self.fs.download(from).map_err(std::io::Error::other)?;
+            }
             let mut shown = u64::MAX;
             return self.fs.copy_file(from, to, &mut |done, total| {
                 let pct = (done * 100).checked_div(total).unwrap_or(100);
                 if pct != shown {
                     shown = pct;
-                    let _ = self.events.send(Event::Progress(self.id, format!("{name} {pct}%")));
+                    (self.report)(Event::Progress(self.id, format!("{name} {pct}%")));
                 }
                 !self.cancelled()
             });

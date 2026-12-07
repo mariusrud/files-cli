@@ -130,7 +130,7 @@ fn remove_temp_refuses_anything_but_a_temp_name() {
 
 #[test]
 fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
-    use files::jobs::{Job, Jobs, Resolution};
+    use files::jobs::{Event, Job, Jobs, Resolution};
     use std::sync::{Arc, Mutex};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -143,7 +143,11 @@ fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
         log.lock().unwrap().push((item.to_path_buf(), taken.to_path_buf()));
         Resolution::Skip
     });
-    let mut jobs = Jobs::with_conflicts(Arc::new(FakeFs(fakes.clone())), root.join("journal"), ask);
+    let (tx, events) = std::sync::mpsc::channel::<Event>();
+    let report = Arc::new(move |e| {
+        let _ = tx.send(e);
+    });
+    let mut jobs = Jobs::new(Arc::new(FakeFs(fakes.clone())), root.join("journal"), ask, report);
     jobs.start(Job::Copy { items: vec![root.join("big.bin")], dest: root.join("dest") });
     let t = Instant::now();
     while std::fs::read_dir(root.join("dest")).unwrap().count() == 0 {
@@ -153,7 +157,10 @@ fn a_name_taken_midway_through_a_copy_goes_to_the_conflict_seam() {
     // Someone else takes the name while the copy runs.
     std::fs::write(root.join("dest/big.bin"), "theirs").unwrap();
     fakes.stall.store(false, Ordering::SeqCst);
-    let out = jobs.wait();
+    let mut out = vec![];
+    while !jobs.idle() {
+        out.extend(jobs.accept(events.recv_timeout(Duration::from_secs(10)).expect("the job finishes")));
+    }
     assert_eq!(*asked.lock().unwrap(), [(root.join("big.bin"), root.join("dest/big.bin"))]);
     assert_eq!(std::fs::read_to_string(root.join("dest/big.bin")).unwrap(), "theirs", "not replaced");
     assert_eq!(std::fs::read_dir(root.join("dest")).unwrap().count(), 1, "no temp left");
