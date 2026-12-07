@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use files::app::App;
 use files::fs::{Cloud, Entry, Fs, Hit, ListError, LocalFs, Meta};
@@ -34,6 +34,14 @@ pub struct Fakes {
     pub reads: Mutex<Vec<PathBuf>>,
     /// Folders whose size takes this long to compute.
     pub slow_size: Mutex<HashMap<PathBuf, Duration>>,
+    /// Folders that are a second volume: a move into or out of one is across volumes.
+    pub volumes: Mutex<Vec<PathBuf>>,
+    /// A pause after each chunk a copy writes, so a test can catch it midway.
+    pub chunk_delay: Mutex<Duration>,
+    /// How long putting text on the pasteboard takes (`pbcopy` waiting on a busy pasteboard).
+    pub pasteboard_delay: Mutex<Duration>,
+    /// While set, a copy hangs after its first chunk, deaf to cancel: a crashed or wedged copy.
+    pub stall: AtomicBool,
     /// What the fake Spotlight has indexed; each query is recorded in `host` as `spotlight:<name>`.
     pub spotlight: Mutex<Vec<PathBuf>>,
 }
@@ -72,6 +80,57 @@ impl Fs for FakeFs {
     }
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         self.record("quick_look", path)
+    }
+    fn stat(&self, path: &Path) -> Option<Entry> {
+        let mut e = LocalFs.stat(path)?;
+        e.dataless = self.0.dataless.lock().unwrap().contains(path);
+        Some(e)
+    }
+    fn volume(&self, path: &Path) -> io::Result<u64> {
+        LocalFs.volume(path)?;
+        let second = self.0.volumes.lock().unwrap().iter().any(|v| path.starts_with(v));
+        Ok(u64::from(second))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        // A rename can't cross volumes.
+        if self.volume(from)? != self.volume(to.parent().unwrap())? {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        LocalFs.rename(from, to)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        LocalFs.create_dir(path)
+    }
+    fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
+        // `guard_io`: reading a placeholder fails rather than downloading it.
+        if self.0.dataless.lock().unwrap().contains(from) {
+            return Err(io::Error::from_raw_os_error(libc::EDEADLK));
+        }
+        self.0.reads.lock().unwrap().push(from.to_path_buf());
+        let delay = *self.0.chunk_delay.lock().unwrap();
+        LocalFs.copy_file(from, to, &mut |done, total| {
+            while self.0.stall.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(delay);
+            progress(done, total)
+        })
+    }
+    fn remove_temp(&self, path: &Path) -> io::Result<()> {
+        LocalFs.remove_temp(path)
+    }
+    /// The fake Trash: records `trash:<path>` and takes the item off the disk.
+    fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
+        for p in paths {
+            self.record("trash", p)?;
+            if p.is_dir() { std::fs::remove_dir_all(p)? } else { std::fs::remove_file(p)? }
+        }
+        Ok(())
+    }
+    fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
+        std::thread::sleep(*self.0.pasteboard_delay.lock().unwrap());
+        self.0.host.lock().unwrap().push(format!("pasteboard:{text}"));
+        Ok(())
     }
     fn meta(&self, path: &Path) -> io::Result<Meta> {
         let mut m = LocalFs.meta(path)?;
@@ -165,7 +224,8 @@ pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fa
     let settings = state_dir.path().join("settings.toml");
     let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone(), settings.clone());
     let mut h = Harness { app, root, fakes, state, settings, _dirs: (dir, state_dir) };
-    h.app.wait();
+    // The start-up sweep is a job: let it finish.
+    h.settle();
     h
 }
 
@@ -176,7 +236,7 @@ impl Harness {
         app.save_state().unwrap();
         let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone(), settings.clone());
         let mut h = Harness { app, root, fakes, state, settings, _dirs };
-        h.app.wait();
+        h.settle();
         h
     }
 
@@ -196,6 +256,33 @@ impl Harness {
             self.app.poll();
         }
         self
+    }
+
+    /// Waits for every job to finish, then for the listings it refreshed.
+    pub fn settle(&mut self) -> &mut Self {
+        self.app.wait_jobs();
+        self
+    }
+
+    /// Polls the app until `done` holds, failing after 10 s.
+    pub fn until(&mut self, what: &str, done: impl Fn(&mut Harness) -> bool) -> &mut Self {
+        let t = Instant::now();
+        while !done(self) {
+            assert!(t.elapsed() < Duration::from_secs(10), "still waiting for {what}");
+            self.app.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self
+    }
+
+    /// Every name in a scratch folder, hidden ones too, sorted.
+    pub fn names(&self, rel: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.root.join(rel))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
     }
 
     pub fn screen(&mut self) -> String {
@@ -263,6 +350,9 @@ pub fn key(code: KeyCode) -> KeyEvent {
 }
 pub fn ch(c: char) -> KeyEvent {
     key(KeyCode::Char(c))
+}
+pub fn shift(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
 }
 pub fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)

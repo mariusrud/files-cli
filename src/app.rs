@@ -16,11 +16,14 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::{self, Action};
+use crate::clipboard::Clip;
 use crate::find::{self, FindView, Found, Mode};
 use crate::fs::{Cloud, Entry, Fs, ListError};
+use crate::jobs::{self, Jobs, Outcome};
 use crate::listing::{self, Sort};
 use crate::menu::MenuView;
 use crate::preview::{self, Look};
+use crate::selection::Selection;
 use crate::settings::{self, Settings};
 use crate::state::{State, tilde};
 
@@ -33,7 +36,13 @@ pub enum Listing {
 pub enum Overlay {
     Menu(MenuView),
     Settings(SettingsView),
-    Help { scroll: usize },
+    /// `T`: the running jobs; Enter cancels the highlighted one.
+    Jobs {
+        sel: usize,
+    },
+    Help {
+        scroll: usize,
+    },
     Find(FindView),
 }
 
@@ -58,6 +67,8 @@ enum Done {
     Sized(PathBuf, u64),
     /// A download or remove-download finished: the item to look at afresh, and what to say.
     Fetched(PathBuf, String),
+    /// A copy, move or other job's progress or result (`jobs.rs`).
+    Job(jobs::Event),
     /// A find's results, for the search numbered so (`App::search`).
     Found(u64, Result<Vec<Found>, String>),
 }
@@ -82,6 +93,10 @@ pub struct App {
     pub filter: String,
     pub filtering: bool,
     pub message: Option<String>,
+    pub selection: Selection,
+    pub clipboard: Option<Clip>,
+    /// Copies and moves in the background: the only way the app reaches them.
+    pub jobs: Jobs,
     pub quit: bool,
     pub state: State,
     state_path: PathBuf,
@@ -114,8 +129,14 @@ impl App {
     pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf, settings_path: PathBuf) -> App {
         let (tx, rx) = channel();
         let state = State::load_from(&state_path);
+        let journal = state_path.parent().unwrap_or(Path::new("/")).join("temp-names");
         let settings = Settings::load_from(&settings_path);
+        let job_tx = tx.clone();
+        let report: jobs::Report = Arc::new(move |e| {
+            let _ = job_tx.send(Done::Job(e));
+        });
         let mut app = App {
+            jobs: Jobs::new(fs.clone(), journal, jobs::skip_all(), report),
             fs,
             cwd: PathBuf::from("/"),
             listings: HashMap::new(),
@@ -128,6 +149,8 @@ impl App {
             filter: String::new(),
             filtering: false,
             message: None,
+            selection: Selection::default(),
+            clipboard: None,
             quit: false,
             state,
             state_path,
@@ -180,7 +203,9 @@ impl App {
             let listed = fs.list(&dir).map(|mut raw| {
                 if sort.needs_stat() {
                     for e in &mut raw {
-                        (e.size, e.modified) = fs.stat(&dir.join(&e.name));
+                        if let Some(s) = fs.stat(&dir.join(&e.name)) {
+                            (e.size, e.modified) = (s.size, s.modified);
+                        }
                     }
                 }
                 let shown = listing::prepare(raw.clone(), sort, hidden);
@@ -250,6 +275,11 @@ impl App {
                 }
                 self.request_preview();
             }
+            Done::Job(e) => {
+                if let Some(o) = self.jobs.accept(e) {
+                    self.job_done(o);
+                }
+            }
         }
     }
 
@@ -263,6 +293,21 @@ impl App {
         any
     }
 
+    /// A job finished: say so, and list the folders it changed afresh.
+    fn job_done(&mut self, o: Outcome) {
+        if o.message.is_some() {
+            self.message = o.message;
+        }
+        for d in o.touched {
+            if self.listings.contains_key(&d) {
+                self.in_flight.remove(&d);
+                self.request(&d);
+            }
+        }
+    }
+
+    /// Listings, previews, sizes and downloads in flight. Jobs are not counted: they run across
+    /// keys (`wait_jobs` waits for them too).
     fn busy(&self) -> bool {
         !(self.in_flight.is_empty()
             && self.looking.is_empty()
@@ -273,10 +318,19 @@ impl App {
 
     /// Waits for all background work in flight (tests, and nothing else).
     pub fn wait(&mut self) {
-        while self.busy() {
+        self.wait_until(|a| !a.busy());
+    }
+
+    /// Waits for every job too, and the listings they refreshed (tests, and nothing else).
+    pub fn wait_jobs(&mut self) {
+        self.wait_until(|a| !a.busy() && a.jobs.idle());
+    }
+
+    fn wait_until(&mut self, done: impl Fn(&App) -> bool) {
+        while !done(self) {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(d) => self.done(d),
-                Err(RecvTimeoutError::Timeout) => panic!("listing still running after 10 s"),
+                Err(RecvTimeoutError::Timeout) => panic!("background work still running after 10 s"),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -391,6 +445,12 @@ impl App {
         let Some(e) = self.entries(&self.cwd).get(i) else { return };
         self.marks.insert(self.cwd.clone(), (e.name.clone(), i));
         self.request_preview();
+    }
+
+    /// Highlights row `i`, clamped to the listing.
+    pub(crate) fn move_to(&mut self, i: usize) {
+        let n = self.entries(&self.cwd).len();
+        self.set_cursor(i.min(n.saturating_sub(1)));
     }
 
     /// The highlighted item's preview: a folder's listing, a file's look (metadata and first
@@ -617,6 +677,7 @@ impl App {
         match self.overlay.take() {
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
+            Some(Overlay::Jobs { sel }) => return self.jobs_key(sel, k),
             Some(Overlay::Settings(v)) => return self.settings_key(v, k),
             Some(Overlay::Find(v)) => return self.find_key(v, k),
             None => {}
@@ -763,11 +824,23 @@ impl App {
                 let target = self.selected_path().unwrap_or_else(|| self.cwd.clone());
                 self.run_on(a, &target);
             }
+            Cancel => self.peel(),
+            Select => self.select_toggle(),
+            SelectRange => self.select_range(),
+            SelectDown => self.select_move(true),
+            SelectUp => self.select_move(false),
+            SelectAll => self.select_all(false),
+            InvertSelection => self.select_all(true),
+            Copy => self.clip(false),
+            Cut => self.clip(true),
+            Paste => self.paste(false),
+            PasteInto => self.paste(true),
+            CopyPath => self.copy_path(),
+            Jobs => self.overlay = Some(Overlay::Jobs { sel: 0 }),
             Info => {
                 self.info = !self.info;
                 self.request_preview();
             }
-            Cancel => {}
             Action::Filter => self.filtering = true,
             Action::Favorite => {} // needs its digit: `handle_key`
             Action::Settings => self.overlay = Some(Overlay::Settings(SettingsView { sel: 0, editing: None })),
@@ -782,6 +855,38 @@ impl App {
             SearchContents => self.open_find(Mode::Contents),
             Quit => self.quit = true,
         }
+    }
+
+    /// `esc` outside an overlay: clear the selection, else the clipboard. One layer per press.
+    fn peel(&mut self) {
+        if !self.selection.is_empty() {
+            self.selection.clear();
+        } else {
+            self.clipboard = None;
+        }
+    }
+
+    fn jobs_key(&mut self, sel: usize, k: KeyEvent) {
+        let ids: Vec<_> = self.jobs.running().map(|j| j.id).collect();
+        let max = ids.len().saturating_sub(1);
+        let sel = match actions::lookup(k) {
+            Some(Action::Jobs | Action::Cancel | Action::Parent) => return,
+            Some(Action::Quit) => {
+                self.quit = true;
+                return;
+            }
+            Some(Action::Menu) => {
+                if let Some(id) = ids.get(sel.min(max)) {
+                    self.jobs.cancel(*id);
+                    self.message = Some("Cancelling…".into());
+                }
+                return;
+            }
+            Some(Action::Down) => (sel + 1).min(max),
+            Some(Action::Up) => sel.saturating_sub(1),
+            _ => sel,
+        };
+        self.overlay = Some(Overlay::Jobs { sel });
     }
 
     /// An item verb on a path (the highlighted row, the folder itself, or the menu's item).

@@ -149,13 +149,23 @@ pub trait Fs: Send + Sync {
     fn open_with(&self, path: &Path) -> anyhow::Result<()>;
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
-    /// Size and date modified, following a symlink. Reading metadata never downloads a cloud
-    /// placeholder.
-    fn stat(&self, path: &Path) -> (u64, Option<SystemTime>) {
-        match std::fs::metadata(path) {
-            Ok(m) => (m.len(), m.modified().ok()),
-            Err(_) => (0, None),
-        }
+
+    /// What is at `path`, `None` when nothing is: a symlink is itself (`link` set, the kind of
+    /// its target), with its target's size and date modified. Reading metadata never downloads a
+    /// cloud placeholder. The sort reads size and date through it; jobs read what a name holds.
+    fn stat(&self, path: &Path) -> Option<Entry> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let link = m.file_type().is_symlink();
+        let target = if link { std::fs::metadata(path).ok() } else { Some(m.clone()) };
+        let kind = match &target {
+            Some(t) if t.is_dir() => Kind::Dir,
+            Some(t) if t.is_file() => Kind::File,
+            _ => Kind::Other,
+        };
+        let shown = target.as_ref().unwrap_or(&m);
+        let dataless = dataless(shown);
+        Some(Entry { name, kind, link, size: shown.len(), modified: shown.modified().ok(), dataless })
     }
     /// What info shows, from metadata alone (a symlink: its target's, with `link` set).
     fn meta(&self, path: &Path) -> io::Result<Meta>;
@@ -179,6 +189,33 @@ pub trait Fs: Send + Sync {
     /// Lines containing `text` in files under `root`, never reading a cloud placeholder: ripgrep
     /// runs under the I/O guard, and a placeholder's per-file error is dropped.
     fn grep(&self, root: &Path, text: &str, stop: &AtomicBool) -> anyhow::Result<Vec<Hit>>;
+
+    // ---- for jobs (`jobs.rs`) and the clipboard ----
+
+    /// Which volume `path` is on: a move across volumes is a copy, then a trash.
+    fn volume(&self, path: &Path) -> io::Result<u64>;
+    /// Renames within a volume. Never replaces: an existing `to` fails with `AlreadyExists`.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Copies one file (a symlink as a link) to a new `to`, calling `progress(done, total)` in
+    /// bytes as it goes; `false` stops it with `Interrupted`. A cloud placeholder fails (`guard_io`):
+    /// the job downloads it first (`Fs::download`), as Finder's copy does.
+    fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()>;
+    /// Deletes what a job wrote under a temp name (a `TEMP_MARK` name) and refuses anything else:
+    /// the user's items go to the Trash.
+    fn remove_temp(&self, path: &Path) -> io::Result<()>;
+    /// Moves items to the Trash. Today the system call (no Put Back); ticket 06 swaps in Finder.
+    fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()>;
+    /// Puts text on the macOS pasteboard.
+    fn set_pasteboard(&self, text: &str) -> anyhow::Result<()>;
+}
+
+/// Every temp name a job writes starts with this, so a cleanup never touches anything else.
+pub const TEMP_MARK: &str = ".files-part-";
+
+/// Whether `path` carries a job's temp name.
+pub fn is_temp(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TEMP_MARK))
 }
 
 pub struct LocalFs;
@@ -261,6 +298,84 @@ impl Fs for LocalFs {
 
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         spawn(Command::new("qlmanage").arg("-p").arg(path))
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::symlink_metadata(path)?.dev())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (f, t) = (c(from)?, c(to)?);
+        // SAFETY: two valid NUL-terminated paths.
+        if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
+        use std::io::{Read, Write};
+        let meta = std::fs::symlink_metadata(from)?;
+        if meta.file_type().is_symlink() {
+            return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        }
+        let total = meta.len();
+        let mut r = std::fs::File::open(from)?;
+        let mut w = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])?;
+            done += n as u64;
+            if !progress(done, total) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        w.set_permissions(meta.permissions())?;
+        if let Ok(m) = meta.modified() {
+            w.set_modified(m)?;
+        }
+        Ok(())
+    }
+
+    fn remove_temp(&self, path: &Path) -> io::Result<()> {
+        if !is_temp(path) {
+            return Err(io::Error::other(format!("not a temp item: {}", path.display())));
+        }
+        match std::fs::symlink_metadata(path)? {
+            m if m.is_dir() => std::fs::remove_dir_all(path),
+            _ => std::fs::remove_file(path),
+        }
+    }
+
+    fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
+        // macOS's `trash` command: the system's trash call, one call for every item.
+        let out = Command::new("/usr/bin/trash").args(paths).stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+
+    fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        child.stdin.take().expect("piped").write_all(text.as_bytes())?;
+        child.wait()?;
+        Ok(())
     }
 
     fn meta(&self, path: &Path) -> io::Result<Meta> {

@@ -1,10 +1,13 @@
 pub mod actions;
 pub mod app;
+pub mod clipboard;
 pub mod find;
 pub mod fs;
+pub mod jobs;
 pub mod listing;
 pub mod menu;
 pub mod preview;
+pub mod selection;
 pub mod settings;
 pub mod state;
 pub mod tui;
