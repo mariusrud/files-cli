@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::actions;
 use crate::app::{App, Listing, Overlay};
 use crate::fs::{Entry, Kind, ListError};
+use crate::listing;
 use crate::menu::{self, MenuView};
 use crate::state::tilde;
 
@@ -104,6 +105,9 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     let h = inner.height as usize;
     let entries = app.entries(dir);
     let n = entries.len();
+    // The current column carries the active sort's field (date or size), when it fits.
+    let sort = app.state.sort;
+    let extra = focus && inner.width >= 30;
     // Scroll only when the highlighted row would leave the view.
     let mut off = app.offsets.get(dir).copied().unwrap_or(0).min(n.saturating_sub(1));
     if let Some(s) = sel {
@@ -118,7 +122,10 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
         .enumerate()
         .skip(off)
         .take(h)
-        .map(|(i, e)| entry_line(e, inner.width as usize, sel == Some(i)))
+        .map(|(i, e)| {
+            let field = if extra { listing::extra(e, sort) } else { None };
+            entry_line(e, field, inner.width as usize, sel == Some(i))
+        })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
     app.offsets.insert(dir.to_path_buf(), off);
@@ -128,8 +135,9 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     }
 }
 
-/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`.
-fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
+/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`, and the
+/// sort's field right-aligned after the name.
+fn entry_line(e: &Entry, field: Option<String>, width: usize, selected: bool) -> Line<'static> {
     let mut name = e.name.clone();
     if e.is_dir() {
         name.push('/');
@@ -137,8 +145,9 @@ fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
     if e.link {
         name.push_str(" →");
     }
-    let name = truncate(&name, width);
-    let pad = width.saturating_sub(name.width());
+    let field = field.map(|f| format!("  {f:>16}")).unwrap_or_default();
+    let name = truncate(&name, width.saturating_sub(field.width()));
+    let pad = width.saturating_sub(name.width() + field.width());
     let mut style = match (e.kind, e.link) {
         (Kind::Dir, _) => Style::new().fg(DIR),
         (Kind::Other, true) => Style::new().fg(Color::Red),
@@ -148,7 +157,7 @@ fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
     if selected {
         style = style.add_modifier(Modifier::REVERSED);
     }
-    Line::from(Span::styled(format!("{name}{}", " ".repeat(pad)), style))
+    Line::from(Span::styled(format!("{name}{}{field}", " ".repeat(pad)), style))
 }
 
 fn truncate(s: &str, w: usize) -> String {

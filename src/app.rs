@@ -16,6 +16,7 @@ use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action};
 use crate::fs::{Entry, Fs, ListError};
+use crate::listing::{self, Sort};
 use crate::menu::MenuView;
 use crate::state::{State, tilde};
 
@@ -30,7 +31,11 @@ pub enum Overlay {
     Help { scroll: usize },
 }
 
-type Listed = (PathBuf, Result<Vec<Entry>, ListError>);
+/// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
+type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
+/// Entries as read; `true` once `Fs::stat` has filled their size and date.
+type Raw = (bool, Vec<Entry>);
+type Shown = (Sort, bool, Vec<Entry>);
 
 /// How often the open folder is checked for having vanished (live refresh replaces this).
 const GONE_CHECK: Duration = Duration::from_secs(1);
@@ -38,13 +43,19 @@ const GONE_CHECK: Duration = Duration::from_secs(1);
 pub struct App {
     pub fs: Arc<dyn Fs>,
     pub cwd: PathBuf,
+    /// What each folder shows: hidden files, the sort and (in the open folder) the filter applied.
     listings: HashMap<PathBuf, Listing>,
+    /// Each folder's entries as read, so the sort, hidden and filter re-apply without re-listing.
+    raw: HashMap<PathBuf, Raw>,
     in_flight: HashSet<PathBuf>,
     /// The highlighted row per folder: its name, and its index for when the name has gone.
     marks: HashMap<PathBuf, (String, usize)>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     pub overlay: Option<Overlay>,
+    /// The `/` filter on the open folder; `filtering` while it is being typed.
+    pub filter: String,
+    pub filtering: bool,
     pub message: Option<String>,
     pub quit: bool,
     pub state: State,
@@ -68,11 +79,14 @@ impl App {
             fs,
             cwd: PathBuf::from("/"),
             listings: HashMap::new(),
+            raw: HashMap::new(),
             in_flight: HashSet::new(),
             marks: HashMap::new(),
             back: vec![],
             forward: vec![],
             overlay: None,
+            filter: String::new(),
+            filtering: false,
             message: None,
             quit: false,
             state,
@@ -110,8 +124,17 @@ impl App {
         }
         self.listings.entry(dir.to_path_buf()).or_insert(Listing::Loading);
         let (fs, tx, dir) = (self.fs.clone(), self.tx.clone(), dir.to_path_buf());
+        let (sort, hidden) = (self.state.sort, self.state.show_hidden);
         std::thread::spawn(move || {
-            let listed = fs.list(&dir).map(prepare);
+            let listed = fs.list(&dir).map(|mut raw| {
+                if sort.needs_stat() {
+                    for e in &mut raw {
+                        (e.size, e.modified) = fs.stat(&dir.join(&e.name));
+                    }
+                }
+                let shown = listing::prepare(raw.clone(), sort, hidden);
+                ((sort.needs_stat(), raw), (sort, hidden, shown))
+            });
             let _ = tx.send((dir, listed));
         });
     }
@@ -119,7 +142,25 @@ impl App {
     fn accept(&mut self, (dir, listed): Listed) {
         self.in_flight.remove(&dir);
         let gone = matches!(listed, Err(ListError::Gone));
-        self.listings.insert(dir.clone(), listed.map_or_else(Listing::Failed, Listing::Ready));
+        match listed {
+            Ok((raw, (sort, hidden, shown))) => {
+                let stale = self.state.sort.needs_stat() && !raw.0;
+                self.raw.insert(dir.clone(), raw);
+                if stale {
+                    // Listed before the sort needed sizes and dates: list again, with them.
+                    self.request(&dir);
+                }
+                if (sort, hidden) == (self.state.sort, self.state.show_hidden) && !self.filtered(&dir) {
+                    self.listings.insert(dir.clone(), Listing::Ready(shown));
+                } else {
+                    self.reshow(&dir);
+                }
+            }
+            Err(e) => {
+                self.raw.remove(&dir);
+                self.listings.insert(dir.clone(), Listing::Failed(e));
+            }
+        }
         if dir == self.cwd {
             if gone {
                 self.fall_back();
@@ -173,6 +214,56 @@ impl App {
             Some(Listing::Ready(v)) => v,
             _ => &[],
         }
+    }
+
+    // ---- what the listing shows: sort, hidden, filter ----
+
+    /// Whether the filter narrows `dir` (only ever the open folder).
+    fn filtered(&self, dir: &Path) -> bool {
+        !self.filter.is_empty() && dir == self.cwd
+    }
+
+    /// Re-applies the sort, hidden files and the filter to a folder already read. Runs on the UI
+    /// thread, but only on a key that changes them: a sort, not a listing.
+    fn reshow(&mut self, dir: &Path) {
+        let Some((_, raw)) = self.raw.get(dir) else { return };
+        let mut v = listing::prepare(raw.clone(), self.state.sort, self.state.show_hidden);
+        if self.filtered(dir) {
+            v.retain(|e| listing::matches(&e.name, &self.filter));
+        }
+        self.listings.insert(dir.to_path_buf(), Listing::Ready(v));
+    }
+
+    fn reshow_all(&mut self) {
+        let dirs: Vec<PathBuf> = self.raw.keys().cloned().collect();
+        for d in dirs {
+            self.reshow(&d);
+        }
+        self.request_preview();
+    }
+
+    /// `t`: the next sort, for every folder, remembered.
+    fn cycle_sort(&mut self) {
+        self.state.sort = self.state.sort.next();
+        self.reshow_all();
+        if self.state.sort.needs_stat() {
+            // Sizes and dates are read on the listing thread: folders listed without them list
+            // again, keeping their rows on screen until then.
+            let bare: Vec<PathBuf> = self.raw.iter().filter(|(_, (stat, _))| !stat).map(|(d, _)| d.clone()).collect();
+            for d in bare {
+                self.request(&d);
+            }
+        }
+        let _ = self.state.save_to(&self.state_path);
+        self.message = Some(format!("Sorted by {}", self.state.sort.label()));
+    }
+
+    /// `.`: hidden files on or off, everywhere, remembered.
+    fn toggle_hidden(&mut self) {
+        self.state.show_hidden = !self.state.show_hidden;
+        self.reshow_all();
+        let _ = self.state.save_to(&self.state_path);
+        self.message = Some(if self.state.show_hidden { "Hidden files shown" } else { "Hidden files hidden" }.into());
     }
 
     // ---- where the cursor is ----
@@ -257,6 +348,7 @@ impl App {
             return;
         }
         self.listings.remove(&gone);
+        self.raw.remove(&gone);
         let name = gone.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.message = Some(format!("{name} is gone: showing its nearest parent"));
         self.go(to);
@@ -361,6 +453,8 @@ impl App {
                 self.run_on(a, &target);
             }
             Cancel => {}
+            Action::Sort => self.cycle_sort(),
+            Action::Hidden => self.toggle_hidden(),
             ToggleKeys => {
                 self.state.show_keys = !self.state.show_keys;
                 let _ = self.state.save_to(&self.state_path);
@@ -385,11 +479,4 @@ impl App {
             Err(e) => format!("{name}: {e:#}"),
         });
     }
-}
-
-/// A listing as the columns show it: dotfiles hidden, folders first, then by name.
-fn prepare(mut v: Vec<Entry>) -> Vec<Entry> {
-    v.retain(|e| !e.name.starts_with('.'));
-    v.sort_by_cached_key(|e| (!e.is_dir(), e.name.to_lowercase()));
-    v
 }
