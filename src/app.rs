@@ -12,11 +12,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::{self, Action};
 use crate::fs::{Entry, Fs, ListError};
+use crate::listing::{self, Sort};
 use crate::menu::MenuView;
+use crate::settings::{self, Settings};
 use crate::state::{State, tilde};
 
 pub enum Listing {
@@ -27,10 +29,21 @@ pub enum Listing {
 
 pub enum Overlay {
     Menu(MenuView),
+    Settings(SettingsView),
     Help { scroll: usize },
 }
 
-type Listed = (PathBuf, Result<Vec<Entry>, ListError>);
+/// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
+/// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
+pub struct SettingsView {
+    pub sel: usize,
+    pub editing: Option<String>,
+}
+
+type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
+/// Entries as read; `true` once `Fs::stat` has filled their size and date.
+type Raw = (bool, Vec<Entry>);
+type Shown = (Sort, bool, Vec<Entry>);
 
 /// How often the open folder is checked for having vanished (live refresh replaces this).
 const GONE_CHECK: Duration = Duration::from_secs(1);
@@ -38,17 +51,25 @@ const GONE_CHECK: Duration = Duration::from_secs(1);
 pub struct App {
     pub fs: Arc<dyn Fs>,
     pub cwd: PathBuf,
+    /// What each folder shows: hidden files, the sort and (in the open folder) the filter applied.
     listings: HashMap<PathBuf, Listing>,
+    /// Each folder's entries as read, so the sort, hidden and filter re-apply without re-listing.
+    raw: HashMap<PathBuf, Raw>,
     in_flight: HashSet<PathBuf>,
     /// The highlighted row per folder: its name, and its index for when the name has gone.
     marks: HashMap<PathBuf, (String, usize)>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     pub overlay: Option<Overlay>,
+    /// The `/` filter on the open folder; `filtering` while it is being typed.
+    pub filter: String,
+    pub filtering: bool,
     pub message: Option<String>,
     pub quit: bool,
     pub state: State,
     state_path: PathBuf,
+    pub settings: Settings,
+    pub settings_path: PathBuf,
     /// Rows in the current column, set by drawing; half a page is half of it.
     pub rows: usize,
     /// The first row shown per folder, kept by drawing so the view scrolls only at its edges.
@@ -61,22 +82,28 @@ pub struct App {
 impl App {
     /// Opens on `start`: a folder, a file (its folder, with it highlighted), or a missing path's
     /// nearest existing parent.
-    pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf) -> App {
+    pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf, settings_path: PathBuf) -> App {
         let (tx, rx) = channel();
         let state = State::load_from(&state_path);
+        let settings = Settings::load_from(&settings_path);
         let mut app = App {
             fs,
             cwd: PathBuf::from("/"),
             listings: HashMap::new(),
+            raw: HashMap::new(),
             in_flight: HashSet::new(),
             marks: HashMap::new(),
             back: vec![],
             forward: vec![],
             overlay: None,
+            filter: String::new(),
+            filtering: false,
             message: None,
             quit: false,
             state,
             state_path,
+            settings,
+            settings_path,
             rows: 20,
             offsets: HashMap::new(),
             tx,
@@ -110,8 +137,17 @@ impl App {
         }
         self.listings.entry(dir.to_path_buf()).or_insert(Listing::Loading);
         let (fs, tx, dir) = (self.fs.clone(), self.tx.clone(), dir.to_path_buf());
+        let (sort, hidden) = (self.state.sort, self.state.show_hidden);
         std::thread::spawn(move || {
-            let listed = fs.list(&dir).map(prepare);
+            let listed = fs.list(&dir).map(|mut raw| {
+                if sort.needs_stat() {
+                    for e in &mut raw {
+                        (e.size, e.modified) = fs.stat(&dir.join(&e.name));
+                    }
+                }
+                let shown = listing::prepare(raw.clone(), sort, hidden);
+                ((sort.needs_stat(), raw), (sort, hidden, shown))
+            });
             let _ = tx.send((dir, listed));
         });
     }
@@ -119,7 +155,25 @@ impl App {
     fn accept(&mut self, (dir, listed): Listed) {
         self.in_flight.remove(&dir);
         let gone = matches!(listed, Err(ListError::Gone));
-        self.listings.insert(dir.clone(), listed.map_or_else(Listing::Failed, Listing::Ready));
+        match listed {
+            Ok((raw, (sort, hidden, shown))) => {
+                let stale = self.state.sort.needs_stat() && !raw.0;
+                self.raw.insert(dir.clone(), raw);
+                if stale {
+                    // Listed before the sort needed sizes and dates: list again, with them.
+                    self.request(&dir);
+                }
+                if (sort, hidden) == (self.state.sort, self.state.show_hidden) && !self.filtered(&dir) {
+                    self.listings.insert(dir.clone(), Listing::Ready(shown));
+                } else {
+                    self.reshow(&dir);
+                }
+            }
+            Err(e) => {
+                self.raw.remove(&dir);
+                self.listings.insert(dir.clone(), Listing::Failed(e));
+            }
+        }
         if dir == self.cwd {
             if gone {
                 self.fall_back();
@@ -175,6 +229,56 @@ impl App {
         }
     }
 
+    // ---- what the listing shows: sort, hidden, filter ----
+
+    /// Whether the filter narrows `dir` (only ever the open folder).
+    fn filtered(&self, dir: &Path) -> bool {
+        !self.filter.is_empty() && dir == self.cwd
+    }
+
+    /// Re-applies the sort, hidden files and the filter to a folder already read. Runs on the UI
+    /// thread, but only on a key that changes them: a sort, not a listing.
+    fn reshow(&mut self, dir: &Path) {
+        let Some((_, raw)) = self.raw.get(dir) else { return };
+        let mut v = listing::prepare(raw.clone(), self.state.sort, self.state.show_hidden);
+        if self.filtered(dir) {
+            v.retain(|e| listing::matches(&e.name, &self.filter));
+        }
+        self.listings.insert(dir.to_path_buf(), Listing::Ready(v));
+    }
+
+    fn reshow_all(&mut self) {
+        let dirs: Vec<PathBuf> = self.raw.keys().cloned().collect();
+        for d in dirs {
+            self.reshow(&d);
+        }
+        self.request_preview();
+    }
+
+    /// `t`: the next sort, for every folder, remembered.
+    fn cycle_sort(&mut self) {
+        self.state.sort = self.state.sort.next();
+        self.reshow_all();
+        if self.state.sort.needs_stat() {
+            // Sizes and dates are read on the listing thread: folders listed without them list
+            // again, keeping their rows on screen until then.
+            let bare: Vec<PathBuf> = self.raw.iter().filter(|(_, (stat, _))| !stat).map(|(d, _)| d.clone()).collect();
+            for d in bare {
+                self.request(&d);
+            }
+        }
+        let _ = self.state.save_to(&self.state_path);
+        self.message = Some(format!("Sorted by {}", self.state.sort.label()));
+    }
+
+    /// `.`: hidden files on or off, everywhere, remembered.
+    fn toggle_hidden(&mut self) {
+        self.state.show_hidden = !self.state.show_hidden;
+        self.reshow_all();
+        let _ = self.state.save_to(&self.state_path);
+        self.message = Some(if self.state.show_hidden { "Hidden files shown" } else { "Hidden files hidden" }.into());
+    }
+
     // ---- where the cursor is ----
 
     /// The highlighted row of a folder: its remembered name, else the remembered index, clamped.
@@ -223,6 +327,9 @@ impl App {
 
     /// Shows `dir`, listing it and its parent afresh.
     fn go(&mut self, dir: PathBuf) {
+        if dir != self.cwd {
+            self.clear_filter();
+        }
         self.cwd = dir;
         let cwd = self.cwd.clone();
         self.request(&cwd);
@@ -257,6 +364,7 @@ impl App {
             return;
         }
         self.listings.remove(&gone);
+        self.raw.remove(&gone);
         let name = gone.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.message = Some(format!("{name} is gone: showing its nearest parent"));
         self.go(to);
@@ -315,10 +423,110 @@ impl App {
         match self.overlay.take() {
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
+            Some(Overlay::Settings(v)) => return self.settings_key(v, k),
             None => {}
         }
-        if let Some(a) = actions::lookup(k) {
-            self.run(a);
+        if self.filtering {
+            return self.filter_key(k);
+        }
+        match actions::lookup(k) {
+            // Esc peels the filter first.
+            Some(Action::Cancel) if !self.filter.is_empty() => self.clear_filter(),
+            Some(Action::Favorite) => self.favorite(actions::favorite_of(k).unwrap_or(0)),
+            Some(a) => self.run(a),
+            None => {}
+        }
+    }
+
+    /// `1`–`9`: to that favorite's folder. A missing or unset one does nothing.
+    fn favorite(&mut self, n: usize) {
+        if let Some(dir) = settings::resolve(self.fs.as_ref(), self.settings.favorite(n)) {
+            self.visit(dir);
+        }
+    }
+
+    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels,
+    /// Ctrl-U clears the field), Esc or `,` closes. A change is saved at once.
+    fn settings_key(&mut self, mut v: SettingsView, k: KeyEvent) {
+        if let Some(buf) = &mut v.editing {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Esc => v.editing = None,
+                KeyCode::Enter => {
+                    let value = v.editing.take().unwrap_or_default();
+                    self.settings.set_favorite(v.sel + 1, &value);
+                    self.message = Some(match self.settings.save_to(&self.settings_path) {
+                        Ok(()) => "Saved".into(),
+                        Err(e) => format!("Saving settings: {e:#}"),
+                    });
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char('u') if ctrl => buf.clear(),
+                KeyCode::Char('c' | 'q') if ctrl => {
+                    self.quit = true;
+                    return;
+                }
+                KeyCode::Char(c) if !ctrl => buf.push(c),
+                _ => {}
+            }
+            self.overlay = Some(Overlay::Settings(v));
+            return;
+        }
+        let last = settings::FAVORITES - 1;
+        match actions::lookup(k) {
+            Some(Action::Cancel | Action::Settings | Action::Parent) => return,
+            Some(Action::Quit) => {
+                self.quit = true;
+                return;
+            }
+            Some(Action::Up) => v.sel = v.sel.saturating_sub(1),
+            Some(Action::Down) => v.sel = (v.sel + 1).min(last),
+            Some(Action::Top) => v.sel = 0,
+            Some(Action::Bottom) => v.sel = last,
+            Some(Action::Menu | Action::Enter) => v.editing = Some(self.settings.favorite(v.sel + 1).to_string()),
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Settings(v));
+    }
+
+    /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
+    fn filter_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.clear_filter(),
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.refilter();
+            }
+            KeyCode::Char(_) if ctrl => {
+                if actions::lookup(k) == Some(Action::Quit) {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                self.filter.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+    }
+
+    fn refilter(&mut self) {
+        let cwd = self.cwd.clone();
+        self.reshow(&cwd);
+        self.request_preview();
+    }
+
+    /// Drops the filter (and leaves typing it), showing the whole open folder again.
+    fn clear_filter(&mut self) {
+        self.filtering = false;
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.refilter();
         }
     }
 
@@ -361,6 +569,11 @@ impl App {
                 self.run_on(a, &target);
             }
             Cancel => {}
+            Action::Filter => self.filtering = true,
+            Action::Favorite => {} // needs its digit: `handle_key`
+            Action::Settings => self.overlay = Some(Overlay::Settings(SettingsView { sel: 0, editing: None })),
+            Action::Sort => self.cycle_sort(),
+            Action::Hidden => self.toggle_hidden(),
             ToggleKeys => {
                 self.state.show_keys = !self.state.show_keys;
                 let _ = self.state.save_to(&self.state_path);
@@ -385,11 +598,4 @@ impl App {
             Err(e) => format!("{name}: {e:#}"),
         });
     }
-}
-
-/// A listing as the columns show it: dotfiles hidden, folders first, then by name.
-fn prepare(mut v: Vec<Entry>) -> Vec<Entry> {
-    v.retain(|e| !e.name.starts_with('.'));
-    v.sort_by_cached_key(|e| (!e.is_dir(), e.name.to_lowercase()));
-    v
 }

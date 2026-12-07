@@ -6,6 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 /// What a row is. A symlink is the kind of its target, with `link` set; a broken link is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub link: bool,
+    /// Bytes and date modified (a symlink's target's), filled by `Fs::stat` only when the sort
+    /// needs them; otherwise 0 and `None`. Folders' sizes are ignored.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
 }
 
 impl Entry {
@@ -66,6 +71,14 @@ pub trait Fs: Send + Sync {
     fn open_with(&self, path: &Path) -> anyhow::Result<()>;
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
+    /// Size and date modified, following a symlink. Reading metadata never downloads a cloud
+    /// placeholder.
+    fn stat(&self, path: &Path) -> (u64, Option<SystemTime>) {
+        match std::fs::metadata(path) {
+            Ok(m) => (m.len(), m.modified().ok()),
+            Err(_) => (0, None),
+        }
+    }
 }
 
 pub struct LocalFs;
@@ -82,7 +95,8 @@ impl Fs for LocalFs {
         let mut out = Vec::new();
         for de in rd {
             let de = de.map_err(|e| ListError::from_io(&e))?;
-            // The directory entry's own type: no stat per row, except for symlinks.
+            // The directory entry's own type: no stat per row, except for symlinks. Size and date
+            // come from `Fs::stat`, only when the sort needs them.
             let Ok(ft) = de.file_type() else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
             let (kind, link) = if ft.is_symlink() {
@@ -99,7 +113,8 @@ impl Fs for LocalFs {
             } else {
                 (Kind::Other, false)
             };
-            out.push(Entry { name, kind, link });
+            let (size, modified) = (0, None);
+            out.push(Entry { name, kind, link, size, modified });
         }
         Ok(out)
     }
