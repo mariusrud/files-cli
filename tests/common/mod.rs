@@ -102,7 +102,7 @@ impl Fs for FakeFs {
     fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
         for p in paths {
             self.record("trash", p)?;
-            LocalFs.remove_temp(p)?;
+            if p.is_dir() { std::fs::remove_dir_all(p)? } else { std::fs::remove_file(p)? }
         }
         Ok(())
     }

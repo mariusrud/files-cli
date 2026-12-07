@@ -80,13 +80,21 @@ pub trait Fs: Send + Sync {
     /// bytes as it goes; `false` stops it with `Interrupted`. A cloud placeholder downloads, as
     /// Finder's copy does.
     fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()>;
-    /// Deletes what a job wrote under a temp name. Only ever a job's own temp item: the user's
-    /// items go to the Trash.
+    /// Deletes what a job wrote under a temp name (a `TEMP_MARK` name) and refuses anything else:
+    /// the user's items go to the Trash.
     fn remove_temp(&self, path: &Path) -> io::Result<()>;
     /// Moves items to the Trash. Today the system call (no Put Back); ticket 06 swaps in Finder.
     fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()>;
     /// Puts text on the macOS pasteboard.
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()>;
+}
+
+/// Every temp name a job writes starts with this, so a cleanup never touches anything else.
+pub const TEMP_MARK: &str = ".files-part-";
+
+/// Whether `path` carries a job's temp name.
+pub fn is_temp(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TEMP_MARK))
 }
 
 pub struct LocalFs;
@@ -239,6 +247,9 @@ impl Fs for LocalFs {
     }
 
     fn remove_temp(&self, path: &Path) -> io::Result<()> {
+        if !is_temp(path) {
+            return Err(io::Error::other(format!("not a temp item: {}", path.display())));
+        }
         match std::fs::symlink_metadata(path)? {
             m if m.is_dir() => std::fs::remove_dir_all(path),
             _ => std::fs::remove_file(path),

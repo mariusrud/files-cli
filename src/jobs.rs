@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::fs::Fs;
+use crate::fs::{Fs, TEMP_MARK, is_temp};
 
 pub type Id = u64;
 
@@ -353,9 +353,6 @@ struct Journal {
     counter: Mutex<u64>,
 }
 
-/// Every temp name holds this, so a sweep never touches anything else.
-const TEMP_MARK: &str = ".files-part-";
-
 impl Journal {
     fn open(dir: PathBuf) -> Journal {
         let file = dir.join(std::process::id().to_string());
@@ -404,8 +401,7 @@ impl Journal {
             }
             for line in std::fs::read_to_string(f.path()).unwrap_or_default().lines() {
                 let p = PathBuf::from(line);
-                let ours = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TEMP_MARK));
-                if ours && fs.stat(&p).is_some() && fs.remove_temp(&p).is_ok() {
+                if is_temp(&p) && fs.stat(&p).is_some() && fs.remove_temp(&p).is_ok() {
                     removed += 1;
                     touched.extend(p.parent().map(Path::to_path_buf));
                 }

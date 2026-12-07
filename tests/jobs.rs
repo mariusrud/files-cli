@@ -116,3 +116,14 @@ fn copying_a_placeholder_downloads_it_and_a_move_on_one_volume_does_not() {
     assert_eq!(h.names("here"), ["a.txt", "b.txt"]);
     assert_eq!(h.host(), vec![format!("download:{}", h.path("cloud/a.txt"))]);
 }
+
+#[test]
+fn remove_temp_refuses_anything_but_a_temp_name() {
+    use files::fs::{Fs, LocalFs};
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("keep");
+    tree(dir.path(), &["keep/a.txt", "notes.md"]);
+    assert!(LocalFs.remove_temp(&keep).is_err(), "a user's folder is not a temp item");
+    assert!(LocalFs.remove_temp(&dir.path().join("notes.md")).is_err());
+    assert!(keep.join("a.txt").exists() && dir.path().join("notes.md").exists(), "both untouched");
+}
