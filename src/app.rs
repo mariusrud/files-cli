@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action};
-use crate::fs::{Entry, Fs, ListError};
+use crate::fs::{Cloud, Entry, Fs, ListError};
 use crate::menu::MenuView;
+use crate::preview::{self, Look};
 use crate::state::{State, tilde};
 
 pub enum Listing {
@@ -31,6 +32,17 @@ pub enum Overlay {
 }
 
 type Listed = (PathBuf, Result<Vec<Entry>, ListError>);
+
+/// What the background threads send back.
+enum Done {
+    Listed(Listed),
+    /// The highlighted item's metadata and preview (`preview::look`).
+    Looked(PathBuf, Look),
+    /// A folder's total size, for info.
+    Sized(PathBuf, u64),
+    /// A download or remove-download finished: the item to look at afresh, and what to say.
+    Fetched(PathBuf, String),
+}
 
 /// How often the open folder is checked for having vanished (live refresh replaces this).
 const GONE_CHECK: Duration = Duration::from_secs(1);
@@ -53,9 +65,17 @@ pub struct App {
     pub rows: usize,
     /// The first row shown per folder, kept by drawing so the view scrolls only at its edges.
     pub offsets: HashMap<PathBuf, usize>,
-    tx: Sender<Listed>,
-    rx: Receiver<Listed>,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
     last_check: Instant,
+    /// `i`: the preview column shows info instead.
+    pub info: bool,
+    looks: HashMap<PathBuf, Look>,
+    looking: HashSet<PathBuf>,
+    sizes: HashMap<PathBuf, u64>,
+    sizing: HashSet<PathBuf>,
+    /// Downloads and remove-downloads running.
+    fetching: usize,
 }
 
 impl App {
@@ -82,6 +102,12 @@ impl App {
             tx,
             rx,
             last_check: Instant::now(),
+            info: false,
+            looks: HashMap::new(),
+            looking: HashSet::new(),
+            sizes: HashMap::new(),
+            sizing: HashSet::new(),
+            fetching: 0,
         };
         let mut dir = start.to_path_buf();
         if !app.fs.is_dir(&dir) {
@@ -112,7 +138,7 @@ impl App {
         let (fs, tx, dir) = (self.fs.clone(), self.tx.clone(), dir.to_path_buf());
         std::thread::spawn(move || {
             let listed = fs.list(&dir).map(prepare);
-            let _ = tx.send((dir, listed));
+            let _ = tx.send(Done::Listed((dir, listed)));
         });
     }
 
@@ -129,21 +155,48 @@ impl App {
         }
     }
 
-    /// Takes finished listings without waiting. True when anything changed.
+    fn done(&mut self, d: Done) {
+        match d {
+            Done::Listed(l) => self.accept(l),
+            Done::Looked(p, look) => {
+                self.looking.remove(&p);
+                self.looks.insert(p, look);
+            }
+            Done::Sized(p, n) => {
+                self.sizing.remove(&p);
+                self.sizes.insert(p, n);
+            }
+            Done::Fetched(p, said) => {
+                self.fetching -= 1;
+                self.message = Some(said);
+                self.looks.remove(&p);
+                if let Some(dir) = p.parent() {
+                    self.request(dir);
+                }
+                self.request_preview();
+            }
+        }
+    }
+
+    /// Takes finished background work without waiting. True when anything changed.
     pub fn poll(&mut self) -> bool {
         let mut any = false;
-        while let Ok(l) = self.rx.try_recv() {
-            self.accept(l);
+        while let Ok(d) = self.rx.try_recv() {
+            self.done(d);
             any = true;
         }
         any
     }
 
-    /// Waits for every listing in flight (tests, and nothing else).
+    fn busy(&self) -> bool {
+        !(self.in_flight.is_empty() && self.looking.is_empty() && self.sizing.is_empty() && self.fetching == 0)
+    }
+
+    /// Waits for all background work in flight (tests, and nothing else).
     pub fn wait(&mut self) {
-        while !self.in_flight.is_empty() {
+        while self.busy() {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(l) => self.accept(l),
+                Ok(d) => self.done(d),
                 Err(RecvTimeoutError::Timeout) => panic!("listing still running after 10 s"),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -211,12 +264,77 @@ impl App {
         self.request_preview();
     }
 
+    /// The highlighted item's preview: a folder's listing, a file's look (metadata and first
+    /// lines), and in info a folder's size. Each is fetched once, off the UI thread.
     fn request_preview(&mut self) {
         if let Some(d) = self.preview_dir()
             && !self.listings.contains_key(&d)
         {
             self.request(&d);
         }
+        let Some(p) = self.selected_path() else { return };
+        if !self.looks.contains_key(&p) && self.looking.insert(p.clone()) {
+            let (fs, tx, p) = (self.fs.clone(), self.tx.clone(), p.clone());
+            std::thread::spawn(move || {
+                let look = preview::look(fs.as_ref(), &p);
+                let _ = tx.send(Done::Looked(p, look));
+            });
+        }
+        if self.info
+            && self.selected().is_some_and(|e| e.is_dir() && !e.dataless)
+            && !self.sizes.contains_key(&p)
+            && self.sizing.insert(p.clone())
+        {
+            let (fs, tx) = (self.fs.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let n = fs.dir_size(&p);
+                let _ = tx.send(Done::Sized(p, n));
+            });
+        }
+    }
+
+    /// The highlighted item's look, once it has landed.
+    pub fn look(&self) -> Option<&Look> {
+        self.selected_path().and_then(|p| self.looks.get(&p))
+    }
+
+    /// A folder's total size, once computed.
+    pub fn dir_size(&self, p: &Path) -> Option<u64> {
+        self.sizes.get(p).copied()
+    }
+
+    /// An item's cloud state as far as known: its look, else its row's flag.
+    pub fn cloud(&self, p: &Path) -> Cloud {
+        if let Some(Look { meta: Ok(m), .. }) = self.looks.get(p) {
+            return m.cloud;
+        }
+        let dataless = p.parent() == Some(self.cwd.as_path())
+            && self
+                .entries(&self.cwd)
+                .iter()
+                .any(|e| e.dataless && Some(e.name.as_str()) == p.file_name().and_then(|n| n.to_str()));
+        if dataless { Cloud::Placeholder } else { Cloud::Local }
+    }
+
+    /// Download or Remove download, off the UI thread; the item is looked at afresh after.
+    fn fetch(&mut self, path: &Path, download: bool) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.message = Some(if download {
+            format!("Downloading {name}…")
+        } else {
+            format!("Removing the download of {name}…")
+        });
+        self.fetching += 1;
+        let (fs, tx, p) = (self.fs.clone(), self.tx.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let said = match (download, if download { fs.download(&p) } else { fs.evict(&p) }) {
+                (true, Ok(())) => format!("Downloaded {name}"),
+                (false, Ok(())) => format!("Removed the download of {name}: it is online only"),
+                (true, Err(e)) => format!("{name} didn't download: {e:#}"),
+                (false, Err(e)) => format!("{name}: remove download failed: {e:#}"),
+            };
+            let _ = tx.send(Done::Fetched(p, said));
+        });
     }
 
     // ---- moving between folders ----
@@ -356,9 +474,13 @@ impl App {
             HistoryBack => self.history(true),
             HistoryForward => self.history(false),
             Menu => self.open_menu(),
-            OpenDefault | Reveal | OpenWith | QuickLook => {
+            OpenDefault | Reveal | OpenWith | QuickLook | Download | RemoveDownload => {
                 let target = self.selected_path().unwrap_or_else(|| self.cwd.clone());
                 self.run_on(a, &target);
+            }
+            Info => {
+                self.info = !self.info;
+                self.request_preview();
             }
             Cancel => {}
             ToggleKeys => {
@@ -378,6 +500,7 @@ impl App {
             Action::Reveal => (self.fs.reveal(path), format!("Revealed {name} in Finder")),
             Action::OpenWith => (self.fs.open_with(path), format!("Open {name} with…")),
             Action::QuickLook => (self.fs.quick_look(path), format!("Quick Look: {name}")),
+            Action::Download | Action::RemoveDownload => return self.fetch(path, a == Action::Download),
             _ => return,
         };
         self.message = Some(match result {

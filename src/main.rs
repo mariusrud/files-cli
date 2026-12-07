@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use files::app::App;
@@ -22,6 +22,8 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Before anything touches the disk: a cloud placeholder's read fails instead of downloading.
+    files::fs::guard_io().context("couldn't set the I/O policy that keeps cloud files online only")?;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         bail!("files needs a terminal");
     }

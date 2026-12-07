@@ -3,9 +3,11 @@
 //! Mac-only parts (`tests/common`). The trait grows one ticket at a time, only as far as a ticket
 //! needs.
 
-use std::io;
+use std::io::{self, Read};
+use std::os::macos::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What a row is. A symlink is the kind of its target, with `link` set; a broken link is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub link: bool,
+    /// A cloud placeholder (online only): shown with `☁`, never read.
+    pub dataless: bool,
 }
 
 impl Entry {
@@ -51,6 +55,62 @@ impl ListError {
     }
 }
 
+/// Whether an item's content is on this Mac. Known from file flags and the file manager, never
+/// from reading the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cloud {
+    /// Not a cloud item.
+    Local,
+    /// Online only: a placeholder whose content is not here (`dataless`). Never read.
+    Placeholder,
+    /// A cloud item whose content is here.
+    Downloaded,
+}
+
+/// What info shows about an item. Gathered from metadata only: nothing here reads content.
+#[derive(Debug, Clone)]
+pub struct Meta {
+    pub kind: Kind,
+    /// Finder's name for the kind: "Folder", "PNG image".
+    pub kind_name: String,
+    /// Bytes; for a placeholder, the size it will have once downloaded.
+    pub size: u64,
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    /// A symlink's target, as the link spells it.
+    pub link: Option<PathBuf>,
+    pub cloud: Cloud,
+}
+
+/// `SF_DATALESS` in `st_flags`: the content is not on disk (ticket 01; `sys/stat.h`).
+pub const SF_DATALESS: u32 = 0x4000_0000;
+
+const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
+const IOPOL_SCOPE_PROCESS: i32 = 0;
+const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1;
+
+unsafe extern "C" {
+    fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
+}
+
+/// The backstop behind the flag check (ADR `2026-12-07_cloud-placeholders-never-read`): from here
+/// on, reading a dataless file in this process, or in a child such as ripgrep, fails with
+/// `EDEADLK` instead of downloading it. Called first thing in `main`.
+pub fn guard_io() -> io::Result<()> {
+    let r = unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_PROCESS,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+fn dataless(m: &std::fs::Metadata) -> bool {
+    m.st_flags() & SF_DATALESS != 0
+}
+
 pub trait Fs: Send + Sync {
     /// The folder's entries, unsorted.
     fn list(&self, dir: &Path) -> Result<Vec<Entry>, ListError>;
@@ -66,6 +126,17 @@ pub trait Fs: Send + Sync {
     fn open_with(&self, path: &Path) -> anyhow::Result<()>;
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
+    /// What info shows, from metadata alone (a symlink: its target's, with `link` set).
+    fn stat(&self, path: &Path) -> io::Result<Meta>;
+    /// Up to `max` bytes from the start of a file. The caller checks `stat` first: never called
+    /// on a placeholder, and refuses one if it is.
+    fn read_head(&self, path: &Path, max: usize) -> io::Result<Vec<u8>>;
+    /// A folder's total size, walking it with metadata only (slow: run it off the UI thread).
+    fn dir_size(&self, path: &Path) -> u64;
+    /// Downloads a placeholder, waiting until its content is here.
+    fn download(&self, path: &Path) -> anyhow::Result<()>;
+    /// Removes a cloud file's downloaded copy, leaving a placeholder, and checks that it held.
+    fn evict(&self, path: &Path) -> anyhow::Result<()>;
 }
 
 pub struct LocalFs;
@@ -85,21 +156,24 @@ impl Fs for LocalFs {
             // The directory entry's own type: no stat per row, except for symlinks.
             let Ok(ft) = de.file_type() else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
-            let (kind, link) = if ft.is_symlink() {
-                let kind = match std::fs::metadata(de.path()) {
+            let (kind, link, meta) = if ft.is_symlink() {
+                let meta = std::fs::metadata(de.path());
+                let kind = match &meta {
                     Ok(m) if m.is_dir() => Kind::Dir,
                     Ok(m) if m.is_file() => Kind::File,
                     _ => Kind::Other,
                 };
-                (kind, true)
+                (kind, true, meta)
             } else if ft.is_dir() {
-                (Kind::Dir, false)
+                (Kind::Dir, false, de.metadata())
             } else if ft.is_file() {
-                (Kind::File, false)
+                (Kind::File, false, de.metadata())
             } else {
-                (Kind::Other, false)
+                (Kind::Other, false, de.metadata())
             };
-            out.push(Entry { name, kind, link });
+            // lstat's flags: reading them never downloads (ticket 01).
+            let dataless = meta.as_ref().is_ok_and(dataless);
+            out.push(Entry { name, kind, link, dataless });
         }
         Ok(out)
     }
@@ -143,6 +217,152 @@ impl Fs for LocalFs {
 
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         spawn(Command::new("qlmanage").arg("-p").arg(path))
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<Meta> {
+        let l = std::fs::symlink_metadata(path)?;
+        let link = if l.file_type().is_symlink() { std::fs::read_link(path).ok() } else { None };
+        // A link describes its target; a broken one, itself.
+        let m = std::fs::metadata(path).unwrap_or(l);
+        let kind = if m.is_dir() {
+            Kind::Dir
+        } else if m.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        };
+        let cloud = if dataless(&m) {
+            Cloud::Placeholder
+        } else if mac::is_ubiquitous(path) {
+            Cloud::Downloaded
+        } else {
+            Cloud::Local
+        };
+        Ok(Meta {
+            kind,
+            kind_name: mac::kind_name(path, kind, &m),
+            size: m.len(),
+            created: m.created().ok(),
+            modified: m.modified().ok(),
+            link,
+            cloud,
+        })
+    }
+
+    fn read_head(&self, path: &Path, max: usize) -> io::Result<Vec<u8>> {
+        if std::fs::metadata(path).is_ok_and(|m| dataless(&m)) {
+            return Err(io::Error::other("online only: not read"));
+        }
+        let mut buf = Vec::new();
+        std::fs::File::open(path)?.take(max as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn dir_size(&self, path: &Path) -> u64 {
+        let mut total = 0;
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for de in rd.flatten() {
+                let Ok(m) = de.metadata() else { continue };
+                if m.is_dir() {
+                    stack.push(de.path());
+                } else if m.is_file() {
+                    total += m.len();
+                }
+            }
+        }
+        total
+    }
+
+    fn download(&self, path: &Path) -> anyhow::Result<()> {
+        mac::start_download(path)?;
+        // The flag clears once the content is here (about 1 s on Google Drive, ticket 01).
+        if wait_flag(path, false, Duration::from_secs(120)) {
+            Ok(())
+        } else {
+            anyhow::bail!("still downloading after 2 minutes")
+        }
+    }
+
+    fn evict(&self, path: &Path) -> anyhow::Result<()> {
+        mac::evict(path)?;
+        // Google Drive undoes an evict issued within ~15 s of a download (ticket 01): the flag
+        // comes back, then goes again. Check that it held.
+        if !wait_flag(path, true, Duration::from_secs(5)) {
+            anyhow::bail!("it didn't hold: Google Drive kept the download");
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| dataless(&m)) {
+            anyhow::bail!("it didn't hold: Google Drive downloaded it again; try again in a few seconds");
+        }
+        Ok(())
+    }
+}
+
+/// Polls the dataless flag until it is `want`, or `limit` passes. True when it got there.
+fn wait_flag(path: &Path, want: bool, limit: Duration) -> bool {
+    let t = Instant::now();
+    loop {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| dataless(&m) == want) {
+            return true;
+        }
+        if t.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The Foundation calls: cloud state, download and evict (ticket 01's probe), Finder's kinds.
+mod mac {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    use objc2_uniform_type_identifiers::UTType;
+
+    use super::Kind;
+
+    fn url(p: &Path) -> Retained<NSURL> {
+        NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))
+    }
+
+    pub fn is_ubiquitous(p: &Path) -> bool {
+        NSFileManager::defaultManager().isUbiquitousItemAtURL(&url(p))
+    }
+
+    pub fn start_download(p: &Path) -> anyhow::Result<()> {
+        NSFileManager::defaultManager()
+            .startDownloadingUbiquitousItemAtURL_error(&url(p))
+            .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))
+    }
+
+    pub fn evict(p: &Path) -> anyhow::Result<()> {
+        NSFileManager::defaultManager()
+            .evictUbiquitousItemAtURL_error(&url(p))
+            .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))
+    }
+
+    /// Finder's kind, from the name alone (Uniform Type Identifiers): nothing is read.
+    pub fn kind_name(p: &Path, kind: Kind, m: &std::fs::Metadata) -> String {
+        match kind {
+            Kind::Dir => return "Folder".into(),
+            Kind::Other => return "Other".into(),
+            Kind::File => {}
+        }
+        let described = p
+            .extension()
+            .and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy())))
+            .filter(|t| !t.isDynamic())
+            .and_then(|t| t.localizedDescription())
+            .map(|d| d.to_string());
+        match described {
+            Some(d) => d,
+            None if m.permissions().mode() & 0o111 != 0 => "Unix executable".into(),
+            None => "Document".into(),
+        }
     }
 }
 

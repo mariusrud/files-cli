@@ -5,12 +5,17 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4.45"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", features = ["UTType"] }
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 strum = { version = "0.26", features = ["derive"] }
+two-face = "0.5.3"
 unicode-width = "0.2"
 
 [dev-dependencies]

@@ -15,8 +15,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
 use crate::app::{App, Listing, Overlay};
-use crate::fs::{Entry, Kind, ListError};
+use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::menu::{self, MenuView};
+use crate::preview::{Body, Look, size_label};
 use crate::state::tilde;
 
 pub const PARENT_MIN_WIDTH: u16 = 100;
@@ -67,9 +68,16 @@ fn draw_columns(f: &mut Frame, app: &mut App, area: Rect) -> Option<Position> {
     let cwd = app.cwd.clone();
     let sel = app.cursor();
     let cursor = column(f, app, &cwd, current, Some(sel), true);
-    // A folder previews its listing; file previews come later.
-    if let (Some(r), Some(d)) = (preview, app.preview_dir()) {
-        column(f, app, &d, r, None, false);
+    // `i` shows info; otherwise a folder previews its listing and a file its look.
+    if let Some(r) = preview {
+        let inner = Rect { width: r.width.saturating_sub(1), ..r };
+        if app.info {
+            draw_info(f, app, inner);
+        } else if let Some(d) = app.preview_dir() {
+            column(f, app, &d, r, None, false);
+        } else {
+            draw_look(f, app, inner);
+        }
     }
     cursor
 }
@@ -128,7 +136,100 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     }
 }
 
-/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`.
+fn dim(s: impl Into<String>) -> Line<'static> {
+    Line::from(s.into()).fg(DIM)
+}
+
+/// A file's preview: its coloured first lines, or what it is when its bytes aren't shown.
+fn draw_look(f: &mut Frame, app: &App, area: Rect) {
+    if app.selected().is_none() {
+        return;
+    }
+    let Some(look) = app.look() else {
+        f.render_widget(Paragraph::new(dim("loading…")), area);
+        return;
+    };
+    let about = |m: &Result<crate::fs::Meta, String>| match m {
+        Ok(m) => vec![Line::from(m.kind_name.clone()), Line::from(size_label(m.size))],
+        Err(_) => vec![],
+    };
+    let lines = match &look.body {
+        Body::Text(lines) => lines.clone(),
+        Body::Binary => [about(&look.meta), vec![Line::from(""), dim("binary: contents not shown")]].concat(),
+        Body::Placeholder => [
+            vec![Line::from("☁ Online only").fg(LINK)],
+            about(&look.meta),
+            vec![Line::from(""), dim("Not downloaded, so not previewed."), dim("Enter › Download fetches it.")],
+        ]
+        .concat(),
+        Body::Unreadable(e) => vec![Line::from(e.clone()).fg(WARN)],
+        Body::Folder => vec![],
+    };
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// `i`: what Finder's Get Info says, from metadata alone.
+fn draw_info(f: &mut Frame, app: &App, area: Rect) {
+    let (Some(e), Some(path)) = (app.selected(), app.selected_path()) else { return };
+    let mut lines = vec![Line::from(e.name.clone()).bold(), Line::from("")];
+    let row = |k: &str, v: String| Line::from(vec![Span::from(format!("{k:<10}")).fg(DIM), Span::from(v)]);
+    match app.look() {
+        None => lines.push(dim("loading…")),
+        Some(Look { meta: Err(err), .. }) => lines.push(Line::from(err.clone()).fg(WARN)),
+        Some(Look { meta: Ok(m), .. }) => {
+            lines.push(row("Kind", m.kind_name.clone()));
+            let size = if m.kind == Kind::Dir {
+                match app.dir_size(&path) {
+                    Some(n) => bytes_label(n),
+                    None if m.cloud == Cloud::Placeholder => "online only".into(),
+                    None => "calculating…".into(),
+                }
+            } else {
+                bytes_label(m.size)
+            };
+            lines.push(row("Size", size));
+            let parent = path.parent().map(tilde).unwrap_or_default();
+            lines.push(row("Where", parent));
+            lines.push(row("Created", date(m.created)));
+            lines.push(row("Modified", date(m.modified)));
+            if let Some(t) = &m.link {
+                lines.push(row("Link to", t.display().to_string()));
+            }
+            match m.cloud {
+                Cloud::Placeholder => lines.push(row("Cloud", "☁ online only, not downloaded".into())),
+                Cloud::Downloaded => lines.push(row("Cloud", "downloaded".into())),
+                Cloud::Local => {}
+            }
+        }
+    }
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), area);
+}
+
+/// "53 KB (52,793 bytes)", or "999 bytes".
+fn bytes_label(n: u64) -> String {
+    if n < 1000 {
+        return size_label(n);
+    }
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    format!("{} ({grouped} bytes)", size_label(n))
+}
+
+fn date(t: Option<std::time::SystemTime>) -> String {
+    match t {
+        Some(t) => chrono::DateTime::<chrono::Local>::from(t).format("%-d %b %Y at %H:%M").to_string(),
+        None => "unknown".into(),
+    }
+}
+
+/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`,
+/// cloud placeholders with `☁`.
 fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
     let mut name = e.name.clone();
     if e.is_dir() {
@@ -136,6 +237,9 @@ fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
     }
     if e.link {
         name.push_str(" →");
+    }
+    if e.dataless {
+        name.push_str(" ☁");
     }
     let name = truncate(&name, width);
     let pad = width.saturating_sub(name.width());
