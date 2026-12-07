@@ -45,7 +45,7 @@ pub struct Look {
 
 /// Looks at `path`: metadata first, and its content only when that says it is here.
 pub fn look(fs: &dyn Fs, path: &Path) -> Look {
-    let meta = match fs.stat(path) {
+    let meta = match fs.meta(path) {
         Ok(m) => m,
         Err(e) => return Look { meta: Err(e.to_string()), body: Body::Unreadable(e.to_string()) },
     };

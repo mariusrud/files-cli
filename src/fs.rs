@@ -22,6 +22,10 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub link: bool,
+    /// Bytes and date modified (a symlink's target's), filled by `Fs::stat` only when the sort
+    /// needs them; otherwise 0 and `None`. Folders' sizes are ignored.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
     /// A cloud placeholder (online only): shown with `☁`, never read.
     pub dataless: bool,
 }
@@ -126,9 +130,17 @@ pub trait Fs: Send + Sync {
     fn open_with(&self, path: &Path) -> anyhow::Result<()>;
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
+    /// Size and date modified, following a symlink. Reading metadata never downloads a cloud
+    /// placeholder.
+    fn stat(&self, path: &Path) -> (u64, Option<SystemTime>) {
+        match std::fs::metadata(path) {
+            Ok(m) => (m.len(), m.modified().ok()),
+            Err(_) => (0, None),
+        }
+    }
     /// What info shows, from metadata alone (a symlink: its target's, with `link` set).
-    fn stat(&self, path: &Path) -> io::Result<Meta>;
-    /// Up to `max` bytes from the start of a file. The caller checks `stat` first: never called
+    fn meta(&self, path: &Path) -> io::Result<Meta>;
+    /// Up to `max` bytes from the start of a file. The caller checks `meta` first: never called
     /// on a placeholder, and refuses one if it is.
     fn read_head(&self, path: &Path, max: usize) -> io::Result<Vec<u8>>;
     /// A folder's total size, walking it with metadata only (slow: run it off the UI thread).
@@ -153,7 +165,8 @@ impl Fs for LocalFs {
         let mut out = Vec::new();
         for de in rd {
             let de = de.map_err(|e| ListError::from_io(&e))?;
-            // The directory entry's own type: no stat per row, except for symlinks.
+            // The directory entry's own type, and an lstat for the cloud flag (a symlink: its
+            // target's). Size and date come from `Fs::stat`, only when the sort needs them.
             let Ok(ft) = de.file_type() else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
             let (kind, link, meta) = if ft.is_symlink() {
@@ -171,9 +184,10 @@ impl Fs for LocalFs {
             } else {
                 (Kind::Other, false, de.metadata())
             };
-            // lstat's flags: reading them never downloads (ticket 01).
+            // Reading the flags never downloads (ticket 01).
             let dataless = meta.as_ref().is_ok_and(dataless);
-            out.push(Entry { name, kind, link, dataless });
+            let (size, modified) = (0, None);
+            out.push(Entry { name, kind, link, size, modified, dataless });
         }
         Ok(out)
     }
@@ -219,7 +233,7 @@ impl Fs for LocalFs {
         spawn(Command::new("qlmanage").arg("-p").arg(path))
     }
 
-    fn stat(&self, path: &Path) -> io::Result<Meta> {
+    fn meta(&self, path: &Path) -> io::Result<Meta> {
         let l = std::fs::symlink_metadata(path)?;
         let link = if l.file_type().is_symlink() { std::fs::read_link(path).ok() } else { None };
         // A link describes its target; a broken one, itself.

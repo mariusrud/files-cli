@@ -87,6 +87,9 @@ impl App {
         match &self.overlay {
             Some(Overlay::Menu(_)) => return vec![("enter", "pick"), ("esc", "close")],
             Some(Overlay::Help { .. }) => return vec![("esc", "close")],
+            Some(Overlay::Settings(v)) if v.editing.is_some() => return vec![("enter", "save"), ("esc", "cancel")],
+            Some(Overlay::Settings(_)) => return vec![("enter", "edit"), ("esc", "close")],
+            None if self.filtering => return vec![("enter", "keep filter"), ("esc", "clear filter")],
             None => {}
         }
         let mut h: Vec<(&str, &str)> = Vec::new();
@@ -94,6 +97,9 @@ impl App {
             h.push(("l", "go in"));
         }
         h.push(("enter", "more"));
+        if !self.filter.is_empty() {
+            h.push(("esc", "clear filter"));
+        }
         if self.can_go_up() {
             h.push(("h", "up"));
         }

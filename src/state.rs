@@ -1,22 +1,27 @@
 //! Runtime state: where the app was and the choices it remembers. Lives in
-//! `~/.local/state/files/state.json` (`FILES_STATE_DIR` overrides). Settings, when they come, live
-//! apart in `~/.config/files/`.
+//! `~/.local/state/files/state.json` (`FILES_STATE_DIR` overrides). Settings live apart, in
+//! `settings.rs`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::listing::Sort;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub last_dir: Option<PathBuf>,
     pub show_keys: bool,
+    /// The sort and hidden files apply to every folder (no per-folder memory).
+    pub sort: Sort,
+    pub show_hidden: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { last_dir: None, show_keys: true }
+        State { last_dir: None, show_keys: true, sort: Sort::Name, show_hidden: false }
     }
 }
 

@@ -7,6 +7,7 @@ use clap::Parser;
 
 use files::app::App;
 use files::fs::LocalFs;
+use files::settings::Settings;
 use files::state::State;
 
 /// A Finder for the terminal.
@@ -37,7 +38,7 @@ fn main() -> Result<()> {
         Some(p) => std::fs::canonicalize(&p).unwrap_or_else(|_| here.join(p)),
         None => here,
     };
-    let mut app = App::new(Arc::new(LocalFs), &start, State::path());
+    let mut app = App::new(Arc::new(LocalFs), &start, State::path(), Settings::path());
     let result = files::tui::run(&mut app);
     app.save_state()?;
     if let Some(f) = cli.cwd_file {

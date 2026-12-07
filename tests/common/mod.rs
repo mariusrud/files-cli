@@ -1,6 +1,7 @@
 //! The key-driven harness: the app on a throwaway temp folder, keys in, the screen out, with no
 //! terminal. The disk is real (the temp dir); the Mac-only parts of `Fs` are fakes that record
-//! what they were asked (`Harness::host`). Tests never open apps or touch the real state file.
+//! what they were asked (`Harness::host`). Tests never open apps or touch the real state or
+//! settings file.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -69,8 +70,8 @@ impl Fs for FakeFs {
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         self.record("quick_look", path)
     }
-    fn stat(&self, path: &Path) -> io::Result<Meta> {
-        let mut m = LocalFs.stat(path)?;
+    fn meta(&self, path: &Path) -> io::Result<Meta> {
+        let mut m = LocalFs.meta(path)?;
         m.cloud = if self.0.dataless.lock().unwrap().contains(path) {
             Cloud::Placeholder
         } else if self.0.downloaded.lock().unwrap().contains(path) {
@@ -118,6 +119,8 @@ pub struct Harness {
     pub root: PathBuf,
     pub fakes: Arc<Fakes>,
     pub state: PathBuf,
+    /// The settings file (beside the state file, in its own temp dir).
+    pub settings: PathBuf,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
@@ -136,8 +139,9 @@ pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fa
     let fakes = Arc::new(Fakes::default());
     fake(&fakes);
     let state = state_dir.path().join("state.json");
-    let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone());
-    let mut h = Harness { app, root, fakes, state, _dirs: (dir, state_dir) };
+    let settings = state_dir.path().join("settings.toml");
+    let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone(), settings.clone());
+    let mut h = Harness { app, root, fakes, state, settings, _dirs: (dir, state_dir) };
     h.app.wait();
     h
 }
@@ -145,10 +149,10 @@ pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fa
 impl Harness {
     /// The same scratch tree and state file, opened afresh: a restart.
     pub fn restart(self, start: &str) -> Harness {
-        let Harness { mut app, root, fakes, state, _dirs } = self;
+        let Harness { mut app, root, fakes, state, settings, _dirs } = self;
         app.save_state().unwrap();
-        let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone());
-        let mut h = Harness { app, root, fakes, state, _dirs };
+        let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone(), settings.clone());
+        let mut h = Harness { app, root, fakes, state, settings, _dirs };
         h.app.wait();
         h
     }
