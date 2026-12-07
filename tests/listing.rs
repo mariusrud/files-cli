@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use ratatui::crossterm::event::KeyCode;
 
 /// The current column's rows as drawn, top to bottom: each name without a folder's `/`, then the
 /// extra field when the sort shows one. Narrow, so only the current column draws.
@@ -81,4 +82,44 @@ fn dot_shows_hidden_files_and_sort_and_hidden_survive_a_restart() {
     assert!(lines(&mut h).iter().any(|l| l.contains("2023-11-1")), "still sorted by date");
     h.keys([ch('.')]);
     assert!(!rows(&mut h).contains(&".dotfile".to_string()));
+}
+
+fn typed(s: &str) -> Vec<ratatui::crossterm::event::KeyEvent> {
+    s.chars().map(ch).collect()
+}
+
+#[test]
+fn slash_filters_as_you_type_enter_keeps_it_and_esc_clears_it() {
+    let mut h = harness(sample, "");
+    h.keys([ch('/')]).keys(typed("TA"));
+    assert_eq!(rows(&mut h), ["beta", "zeta.txt"], "case-insensitive, narrowing as you type");
+    assert!(h.screen().contains("/TA"), "the filter shows while typed");
+    h.keys([key(KeyCode::Backspace)]);
+    assert_eq!(rows(&mut h), ["beta", "notes.md", "zeta.txt"]);
+    h.keys(typed("q")).keys([key(KeyCode::Enter)]);
+    assert!(!h.app.quit, "letters type while filtering");
+    assert_eq!(rows(&mut h), ["no match for /Tq"]);
+    // `/` again edits the kept filter.
+    h.keys([ch('/'), key(KeyCode::Backspace), key(KeyCode::Enter)]);
+    // Kept: keys move again, within the filtered rows.
+    h.keys([ch('j')]);
+    assert_eq!(h.selected(), "notes.md");
+    h.keys([key(KeyCode::Esc)]);
+    assert_eq!(rows(&mut h), ["alpha", "beta", "gamma", "notes.md", "zeta.txt"]);
+    assert_eq!(h.selected(), "notes.md", "the cursor stays on its row");
+
+    // Esc while typing clears too.
+    h.keys([ch('/')]).keys(typed("zz")).keys([key(KeyCode::Esc)]);
+    assert_eq!(rows(&mut h).len(), 5);
+}
+
+#[test]
+fn leaving_the_folder_clears_the_filter() {
+    let mut h = harness(sample, "");
+    h.keys([ch('/')]).keys(typed("alp")).keys([key(KeyCode::Enter)]);
+    assert_eq!(rows(&mut h), ["alpha"]);
+    h.keys([ch('l')]);
+    assert_eq!(rows(&mut h), ["inner", "one.txt", "two.txt"], "not carried into the next folder");
+    h.keys([ch('h')]);
+    assert_eq!(rows(&mut h), ["alpha", "beta", "gamma", "notes.md", "zeta.txt"]);
 }

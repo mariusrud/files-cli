@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::{self, Action};
 use crate::fs::{Entry, Fs, ListError};
@@ -314,6 +314,9 @@ impl App {
 
     /// Shows `dir`, listing it and its parent afresh.
     fn go(&mut self, dir: PathBuf) {
+        if dir != self.cwd {
+            self.clear_filter();
+        }
         self.cwd = dir;
         let cwd = self.cwd.clone();
         self.request(&cwd);
@@ -409,8 +412,53 @@ impl App {
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
             None => {}
         }
-        if let Some(a) = actions::lookup(k) {
-            self.run(a);
+        if self.filtering {
+            return self.filter_key(k);
+        }
+        match actions::lookup(k) {
+            // Esc peels the filter first.
+            Some(Action::Cancel) if !self.filter.is_empty() => self.clear_filter(),
+            Some(a) => self.run(a),
+            None => {}
+        }
+    }
+
+    /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
+    fn filter_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.clear_filter(),
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.refilter();
+            }
+            KeyCode::Char(_) if ctrl => {
+                if actions::lookup(k) == Some(Action::Quit) {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                self.filter.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+    }
+
+    fn refilter(&mut self) {
+        let cwd = self.cwd.clone();
+        self.reshow(&cwd);
+        self.request_preview();
+    }
+
+    /// Drops the filter (and leaves typing it), showing the whole open folder again.
+    fn clear_filter(&mut self) {
+        self.filtering = false;
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.refilter();
         }
     }
 
@@ -453,6 +501,7 @@ impl App {
                 self.run_on(a, &target);
             }
             Cancel => {}
+            Action::Filter => self.filtering = true,
             Action::Sort => self.cycle_sort(),
             Action::Hidden => self.toggle_hidden(),
             ToggleKeys => {

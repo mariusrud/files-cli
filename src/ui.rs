@@ -35,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bar)]).areas(area);
     app.rows = main.height as usize;
     let cursor = draw_columns(f, app, main);
-    draw_status(f, app, status);
+    let cursor = draw_status(f, app, status).or(cursor);
     if bar == 1 {
         draw_keys(f, app, keys);
     }
@@ -96,7 +96,10 @@ pub fn notice(listing: Option<&Listing>) -> Option<Vec<String>> {
 fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usize>, focus: bool) -> Option<Position> {
     // One space of gutter between columns.
     let inner = Rect { width: area.width.saturating_sub(1), ..area };
-    if let Some(lines) = notice(app.listing(dir)) {
+    if let Some(mut lines) = notice(app.listing(dir)) {
+        if focus && !app.filter.is_empty() && lines == ["empty"] {
+            lines = vec![format!("no match for /{}", app.filter)];
+        }
         let style = if matches!(app.listing(dir), Some(Listing::Failed(_))) { WARN } else { DIM };
         let text: Vec<Line> = lines.into_iter().map(|l| Line::from(l).fg(style)).collect();
         f.render_widget(Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }), inner);
@@ -175,15 +178,27 @@ fn truncate(s: &str, w: usize) -> String {
     out
 }
 
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+/// The status line: where you are, the count, the filter and a message. Returns the cursor's
+/// position while the filter is typed.
+fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     let mut spans = vec![Span::from(tilde(&app.cwd)).bold()];
     if let Some(Listing::Ready(v)) = app.listing(&app.cwd) {
         spans.push(Span::from(format!("  {} items", v.len())).fg(DIM));
+    }
+    let mut cursor = None;
+    if app.filtering || !app.filter.is_empty() {
+        spans.push(Span::from("  /"));
+        spans.push(Span::from(app.filter.clone()).bold());
+        if app.filtering {
+            let w: usize = spans.iter().map(|s| s.content.width()).sum();
+            cursor = Some(Position::new(area.x + w.min(area.width as usize) as u16, area.y));
+        }
     }
     if let Some(m) = &app.message {
         spans.push(Span::from(format!("  {m}")));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+    cursor
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
