@@ -6,7 +6,7 @@
 //! and sorts it, and `poll` takes the result. Until a folder's first listing lands its column says
 //! "loading"; a folder listed before keeps showing that listing while the new one comes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,9 +19,10 @@ use crate::actions::{self, Action};
 use crate::clipboard::Clip;
 use crate::find::{self, FindView, Found, Mode};
 use crate::fs::{Cloud, Entry, Fs, ListError};
-use crate::jobs::{self, Jobs, Outcome};
+use crate::jobs::{self, Answer, Jobs, Outcome, Resolution};
 use crate::listing::{self, Sort};
 use crate::menu::MenuView;
+use crate::ops::{ConfirmView, ConflictView, PromptView, Question};
 use crate::preview::{self, Look};
 use crate::selection::Selection;
 use crate::settings::{self, Settings};
@@ -44,6 +45,12 @@ pub enum Overlay {
         scroll: usize,
     },
     Find(FindView),
+    /// `D`'s "Move to the Trash?"
+    Confirm(ConfirmView),
+    /// Naming an item: `r`, `n`, New file.
+    Prompt(PromptView),
+    /// A paste met a taken name; the job waits for the answer.
+    Conflict(ConflictView),
 }
 
 /// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
@@ -71,6 +78,8 @@ enum Done {
     Job(jobs::Event),
     /// A find's results, for the search numbered so (`App::search`).
     Found(u64, Result<Vec<Found>, String>),
+    /// A paste's name clash, from the job's thread (`ops.rs`).
+    Conflict(Question),
 }
 
 /// How often the open folder is checked for having vanished (live refresh replaces this).
@@ -121,6 +130,10 @@ pub struct App {
     search_gen: u64,
     search_stop: Arc<AtomicBool>,
     searching: bool,
+    /// Name clashes waiting for the conflict dialog, oldest first.
+    pub(crate) questions: VecDeque<Question>,
+    /// The file `e` asked to edit, until the terminal loop takes it.
+    pub(crate) editing: Option<PathBuf>,
 }
 
 impl App {
@@ -135,8 +148,18 @@ impl App {
         let report: jobs::Report = Arc::new(move |e| {
             let _ = job_tx.send(Done::Job(e));
         });
+        // A name clash waits, on its job's thread, for the conflict dialog's answer. If the app
+        // has gone, nothing answers: skip.
+        let ask_tx = tx.clone();
+        let ask: jobs::Ask = Arc::new(move |item: &Path, taken: &Path| {
+            let (reply, answer) = channel();
+            let q = Question { item: item.to_path_buf(), taken: taken.to_path_buf(), reply };
+            let sent = ask_tx.send(Done::Conflict(q)).is_ok();
+            let skip = Answer::once(Resolution::Skip);
+            if sent { answer.recv().unwrap_or(skip) } else { skip }
+        });
         let mut app = App {
-            jobs: Jobs::new(fs.clone(), journal, jobs::skip_all(), report),
+            jobs: Jobs::new(fs.clone(), journal, ask, report),
             fs,
             cwd: PathBuf::from("/"),
             listings: HashMap::new(),
@@ -170,6 +193,8 @@ impl App {
             search_gen: 0,
             search_stop: Arc::new(AtomicBool::new(false)),
             searching: false,
+            questions: VecDeque::new(),
+            editing: None,
         };
         let mut dir = start.to_path_buf();
         if !app.fs.is_dir(&dir) {
@@ -280,7 +305,31 @@ impl App {
                     self.job_done(o);
                 }
             }
+            Done::Conflict(q) => {
+                self.questions.push_back(q);
+                self.ask_next();
+            }
         }
+    }
+
+    /// Lists `dir` afresh, if it is shown.
+    pub(crate) fn relist(&mut self, dir: &Path) {
+        if self.listings.contains_key(dir) {
+            self.in_flight.remove(dir);
+            self.request(dir);
+        }
+    }
+
+    /// Highlights `name` in `dir`, now or once its listing lands.
+    pub(crate) fn mark(&mut self, dir: &Path, name: &str) {
+        let i = self.marks.get(dir).map(|m| m.1).unwrap_or(0);
+        self.marks.insert(dir.to_path_buf(), (name.to_string(), i));
+    }
+
+    /// Drops an item's cached look, so it is looked at afresh.
+    pub(crate) fn forget_look(&mut self, p: &Path) {
+        self.looks.remove(p);
+        self.request_preview();
     }
 
     /// Takes finished background work without waiting. True when anything changed.
@@ -299,10 +348,7 @@ impl App {
             self.message = o.message;
         }
         for d in o.touched {
-            if self.listings.contains_key(&d) {
-                self.in_flight.remove(&d);
-                self.request(&d);
-            }
+            self.relist(&d);
         }
     }
 
@@ -673,8 +719,17 @@ impl App {
     // ---- keys ----
 
     pub fn handle_key(&mut self, k: KeyEvent) {
+        self.key(k);
+        // A dialog just closed: a name clash still waiting shows now.
+        self.ask_next();
+    }
+
+    fn key(&mut self, k: KeyEvent) {
         self.message = None;
         match self.overlay.take() {
+            Some(Overlay::Conflict(v)) => return self.conflict_key(v, k),
+            Some(Overlay::Confirm(v)) => return self.confirm_key(v, k),
+            Some(Overlay::Prompt(v)) => return self.prompt_key(v, k),
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
             Some(Overlay::Jobs { sel }) => return self.jobs_key(sel, k),
@@ -836,6 +891,11 @@ impl App {
             Paste => self.paste(false),
             PasteInto => self.paste(true),
             CopyPath => self.copy_path(),
+            Rename => self.rename_ask(None),
+            NewFolder => self.new_item(true),
+            NewFile => self.new_item(false),
+            Trash => self.trash_ask(self.targets()),
+            Edit => self.edit(None),
             Jobs => self.overlay = Some(Overlay::Jobs { sel: 0 }),
             Info => {
                 self.info = !self.info;

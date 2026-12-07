@@ -19,6 +19,7 @@ use crate::find;
 use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::listing;
 use crate::menu::{self, MenuView};
+use crate::ops::{self, ConfirmView, ConflictView, PromptView};
 use crate::preview::{Body, Look, size_label};
 use crate::settings;
 use crate::state::tilde;
@@ -49,6 +50,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Jobs { sel }) => draw_jobs(f, app, *sel, area),
         Some(Overlay::Settings(v)) => draw_settings(f, app, v, area),
         Some(Overlay::Find(v)) => draw_find(f, v, area),
+        Some(Overlay::Confirm(v)) => draw_confirm(f, v, area),
+        Some(Overlay::Prompt(v)) => draw_prompt(f, v, area),
+        Some(Overlay::Conflict(v)) => draw_conflict(f, v, area),
         None => cursor,
     };
     if let Some(p) = cursor {
@@ -513,4 +517,72 @@ fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> 
         let off = (v.sel + 1).saturating_sub(room);
         Some(Position::new(inner.x, inner.y + 2 + (v.sel - off) as u16))
     }
+}
+
+/// A row of buttons, the highlighted one reversed. Returns the line and the highlighted button's
+/// column.
+fn buttons(labels: &[&str], sel: usize) -> (Line<'static>, u16) {
+    let mut spans = vec![Span::from(" ")];
+    let mut x = 1;
+    let mut at = 0;
+    for (i, l) in labels.iter().enumerate() {
+        let text = format!("[ {l} ]");
+        if i == sel {
+            at = x;
+            spans.push(Span::styled(text.clone(), Style::new().add_modifier(Modifier::REVERSED)));
+        } else {
+            spans.push(Span::from(text.clone()));
+        }
+        spans.push(Span::from("  "));
+        x += text.width() + 2;
+    }
+    (Line::from(spans), at as u16)
+}
+
+/// A small dialog: a title, lines of text, then the buttons. The cursor sits on the highlighted
+/// button.
+fn dialog(f: &mut Frame, area: Rect, title: &str, text: Vec<Line<'static>>, labels: &[&str], sel: usize) -> Position {
+    let (row, at) = buttons(labels, sel);
+    let w = text.iter().map(Line::width).chain([row.width(), title.width() + 4]).max().unwrap_or(20) + 4;
+    let r = popup(area, w.max(36) as u16, text.len() as u16 + 4);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(format!(" {title} "));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let y = inner.y + text.len() as u16 + 1;
+    let mut lines = text;
+    lines.push(Line::from(""));
+    lines.push(row);
+    f.render_widget(Paragraph::new(lines), inner);
+    Position::new(inner.x + at, y)
+}
+
+fn draw_confirm(f: &mut Frame, v: &ConfirmView, area: Rect) -> Option<Position> {
+    let text = vec![Line::from(format!(" {}", v.question())), dim(" Finder's Put Back can restore it.")];
+    Some(dialog(f, area, "Trash", text, &["Cancel", "Move to Trash"], usize::from(v.trash)))
+}
+
+fn draw_conflict(f: &mut Frame, v: &ConflictView, area: Rect) -> Option<Position> {
+    let name = v.q.taken.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = v.q.taken.parent().map(tilde).unwrap_or_default();
+    let mark = if v.to_all { "[x]" } else { "[ ]" };
+    let text = vec![
+        Line::from(format!(" {name} is already in {dir}.")),
+        Line::from(format!(" {mark} Apply to all (a)")).fg(DIM),
+    ];
+    let labels: Vec<&str> = ops::CHOICES.iter().map(|(_, l)| *l).collect();
+    Some(dialog(f, area, "Name taken", text, &labels, v.sel))
+}
+
+fn draw_prompt(f: &mut Frame, v: &PromptView, area: Rect) -> Option<Position> {
+    let r = popup(area, 60, 3);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", v.title));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let text = format!(" {}", v.text);
+    let shown = truncate_left(&text, inner.width.saturating_sub(1) as usize);
+    let x = shown.width().min(inner.width as usize) as u16;
+    f.render_widget(Paragraph::new(Line::from(shown)), inner);
+    Some(Position::new(inner.x + x, inner.y))
 }

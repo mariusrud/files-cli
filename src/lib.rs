@@ -6,6 +6,7 @@ pub mod fs;
 pub mod jobs;
 pub mod listing;
 pub mod menu;
+pub mod ops;
 pub mod preview;
 pub mod selection;
 pub mod settings;

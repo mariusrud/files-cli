@@ -197,6 +197,8 @@ pub trait Fs: Send + Sync {
     /// Renames within a volume. Never replaces: an existing `to` fails with `AlreadyExists`.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Makes a new empty file. Never replaces: an existing `path` fails with `AlreadyExists`.
+    fn create_file(&self, path: &Path) -> io::Result<()>;
     /// Copies one file (a symlink as a link) to a new `to`, calling `progress(done, total)` in
     /// bytes as it goes; `false` stops it with `Interrupted`. A cloud placeholder fails (`guard_io`):
     /// the job downloads it first (`Fs::download`), as Finder's copy does.
@@ -204,7 +206,8 @@ pub trait Fs: Send + Sync {
     /// Deletes what a job wrote under a temp name (a `TEMP_MARK` name) and refuses anything else:
     /// the user's items go to the Trash.
     fn remove_temp(&self, path: &Path) -> io::Result<()>;
-    /// Moves items to the Trash. Today the system call (no Put Back); ticket 06 swaps in Finder.
+    /// Moves items to the Trash, where Finder's Put Back works on them (ADR
+    /// `2026-12-07_trash-through-the-system-call`). Never deletes. Stops at the first failure.
     fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()>;
     /// Puts text on the macOS pasteboard.
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()>;
@@ -322,6 +325,10 @@ impl Fs for LocalFs {
         std::fs::create_dir(path)
     }
 
+    fn create_file(&self, path: &Path) -> io::Result<()> {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
+    }
+
     fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
         use std::io::{Read, Write};
         let meta = std::fs::symlink_metadata(from)?;
@@ -362,10 +369,8 @@ impl Fs for LocalFs {
     }
 
     fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
-        // macOS's `trash` command: the system's trash call, one call for every item.
-        let out = Command::new("/usr/bin/trash").args(paths).stdin(Stdio::null()).output()?;
-        if !out.status.success() {
-            anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        for p in paths {
+            LocalFs::trash_one(p)?;
         }
         Ok(())
     }
@@ -435,12 +440,13 @@ impl Fs for LocalFs {
     }
 
     fn download(&self, path: &Path) -> anyhow::Result<()> {
+        // `startDownloading…` only starts it: the content is here once the flag clears (about 1 s
+        // on Google Drive, ticket 01). Until then a read fails (`guard_io`), so this waits.
         mac::start_download(path)?;
-        // The flag clears once the content is here (about 1 s on Google Drive, ticket 01).
-        if wait_flag(path, false, Duration::from_secs(120)) {
+        if wait_flag(path, false, DOWNLOAD_LIMIT) {
             Ok(())
         } else {
-            anyhow::bail!("still downloading after 2 minutes")
+            anyhow::bail!("still downloading after {} s; try again once it is here", DOWNLOAD_LIMIT.as_secs())
         }
     }
 
@@ -467,17 +473,38 @@ impl Fs for LocalFs {
     }
 }
 
+impl LocalFs {
+    /// Moves one item to the Trash (`NSFileManager.trashItemAtURL`, which records Put Back) and
+    /// returns where it went.
+    pub fn trash_one(path: &Path) -> anyhow::Result<PathBuf> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        mac::trash(path).map_err(|e| anyhow::anyhow!("{name}: {e}"))
+    }
+}
+
+/// How long `Fs::download` waits for a placeholder's content before giving up.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(120);
+
 /// Polls the dataless flag until it is `want`, or `limit` passes. True when it got there.
 fn wait_flag(path: &Path, want: bool, limit: Duration) -> bool {
+    poll_until(
+        || std::fs::symlink_metadata(path).is_ok_and(|m| dataless(&m) == want),
+        limit,
+        Duration::from_millis(250),
+    )
+}
+
+/// Checks `done` every `step` until it holds (true) or `limit` passes (false).
+fn poll_until(mut done: impl FnMut() -> bool, limit: Duration, step: Duration) -> bool {
     let t = Instant::now();
     loop {
-        if std::fs::symlink_metadata(path).is_ok_and(|m| dataless(&m) == want) {
+        if done() {
             return true;
         }
         if t.elapsed() >= limit {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(step);
     }
 }
 
@@ -512,6 +539,14 @@ mod mac {
             .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))
     }
 
+    pub fn trash(p: &Path) -> Result<std::path::PathBuf, String> {
+        let mut out = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url(p), Some(&mut out))
+            .map_err(|e| e.localizedDescription().to_string())?;
+        Ok(out.and_then(|u| u.path()).map(|s| s.to_string().into()).unwrap_or_default())
+    }
+
     /// Finder's kind, from the name alone (Uniform Type Identifiers): nothing is read.
     pub fn kind_name(p: &Path, kind: Kind, m: &std::fs::Metadata) -> String {
         match kind {
@@ -536,6 +571,26 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_waits_until_the_content_is_here_and_gives_up_at_the_limit() {
+        // The flag clears on the third look: the wait sees it.
+        let mut looks = 0;
+        let ms = Duration::from_millis;
+        assert!(poll_until(
+            || {
+                looks += 1;
+                looks == 3
+            },
+            ms(500),
+            ms(1)
+        ));
+        assert_eq!(looks, 3);
+        // It never clears: false once the limit passes, not before.
+        let t = Instant::now();
+        assert!(!poll_until(|| false, ms(50), ms(5)));
+        assert!(t.elapsed() >= ms(50));
+    }
 
     #[test]
     fn errno_says_which_denial() {

@@ -28,6 +28,11 @@ pub const ITEM_MENU: &[(Action, &str)] = &[
     (Copy, "Copy"),
     (Cut, "Cut"),
     (CopyPath, "Copy path"),
+    (Rename, "Rename"),
+    (Edit, "Edit"),
+    (Trash, "Move to Trash"),
+    (NewFolder, "New folder"),
+    (NewFile, "New file"),
     (QuickLook, "Quick Look"),
     (Download, "Download"),
     (RemoveDownload, "Remove download"),
@@ -40,9 +45,9 @@ pub fn label(a: Action) -> &'static str {
 impl App {
     /// Enter: the highlighted item's menu, or on an empty folder the folder's own.
     pub(crate) fn open_menu(&mut self) {
-        let (target, go_in) = match self.selected() {
-            Some(e) => (self.cwd.join(&e.name), e.is_dir()),
-            None => (self.cwd.clone(), false),
+        let (target, go_in, item) = match self.selected() {
+            Some(e) => (self.cwd.join(&e.name), e.is_dir(), true),
+            None => (self.cwd.clone(), false, false),
         };
         let title = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let cloud = self.cloud(&target);
@@ -51,6 +56,9 @@ impl App {
             .map(|(a, _)| *a)
             .filter(|a| match a {
                 Enter => go_in,
+                // The folder's own menu (an empty folder) doesn't rename or trash the folder you're in.
+                Rename | Trash => item,
+                Edit => item && !go_in,
                 Download => cloud == Cloud::Placeholder,
                 RemoveDownload => cloud == Cloud::Downloaded,
                 _ => true,
@@ -82,9 +90,13 @@ impl App {
             // The menu's item is the highlighted row, so going in is `l`.
             Enter => self.run(Enter),
             // The selection, if there is one; else the menu's item.
-            Copy | Cut | CopyPath if !self.selection.is_empty() => self.run(a),
+            Copy | Cut | CopyPath | Rename | Edit | Trash if !self.selection.is_empty() => self.run(a),
             Copy | Cut => self.clip_these(a == Cut, vec![m.target.clone()]),
             CopyPath => self.copy_paths(vec![m.target.clone()]),
+            Rename => self.rename_ask(Some(m.target.clone())),
+            Edit => self.edit(Some(m.target.clone())),
+            Trash => self.trash_ask(vec![m.target.clone()]),
+            NewFolder | NewFile => self.run(a),
             _ => self.run_on(a, &m.target),
         }
     }
@@ -93,6 +105,14 @@ impl App {
     pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
         match &self.overlay {
             Some(Overlay::Menu(_)) => return vec![("enter", "pick"), ("esc", "close")],
+            Some(Overlay::Confirm(_)) => return vec![("enter", "pick"), ("←/→", "choose"), ("esc", "cancel")],
+            Some(Overlay::Conflict(v)) => {
+                let all = if v.to_all { "just this one" } else { "apply to all" };
+                return vec![("enter", "pick"), ("←/→", "choose"), ("a", all), ("esc", "skip")];
+            }
+            Some(Overlay::Prompt(v)) => {
+                return vec![("enter", "save"), ("esc", if v.title == "Rename" { "cancel" } else { "keep name" })];
+            }
             Some(Overlay::Help { .. }) => return vec![("esc", "close")],
             Some(Overlay::Jobs { .. }) => return vec![("enter", "cancel job"), ("esc", "close")],
             Some(Overlay::Settings(v)) if v.editing.is_some() => return vec![("enter", "save"), ("esc", "cancel")],
@@ -136,6 +156,9 @@ impl App {
             h.push(("esc", "clear filter"));
         } else if picked || self.clipboard.is_some() {
             h.push(("esc", "clear"));
+        }
+        if picked {
+            h.push(("D", "trash"));
         }
         if self.can_go_up() {
             h.push(("h", "up"));

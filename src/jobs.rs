@@ -1,4 +1,4 @@
-//! Background jobs: copies and moves (and, from ticket 06, trashing). The app reaches them only
+//! Background jobs: copies, moves and trashing. The app reaches them only
 //! through `Jobs`: commands go over a channel to a dispatcher thread, which runs each job on its own
 //! worker thread, and progress and results come back as `Event`s through the app's `Report` (the
 //! app's one channel of finished background work), which the app hands to `Jobs::accept`. Nothing
@@ -10,6 +10,7 @@
 //! what a dead run left behind (`sweep`). Adding a job kind means a `Job` variant and its arm in
 //! `Worker::run`.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +32,8 @@ pub enum Job {
     Sweep,
     /// Puts text (`C`'s paths) on the macOS pasteboard, off the UI thread: `pbcopy` can wait.
     Pasteboard { text: String },
+    /// Moves the items to the Trash (`D`), where Finder's Put Back works on them.
+    Trash { items: Vec<PathBuf> },
 }
 
 impl Job {
@@ -41,30 +44,47 @@ impl Job {
             Job::Move { items, dest } => ("Move", items, dest),
             Job::Sweep => return "Clear leftover temp files".into(),
             Job::Pasteboard { .. } => return "Copy the path".into(),
+            Job::Trash { items } => return format!("Move {} to the Trash", count_or_name(items)),
         };
         format!("{verb} {} to {}", count_or_name(items), name_of(dest))
     }
 
     /// Whether the jobs list shows it: housekeeping and quick jobs stay out of it.
     fn listed(&self) -> bool {
-        matches!(self, Job::Copy { .. } | Job::Move { .. })
+        matches!(self, Job::Copy { .. } | Job::Move { .. } | Job::Trash { .. })
     }
 }
 
 /// What a paste does with an item whose name is already taken in the destination.
 ///
 /// Every name clash in a job, whether found before the copy starts or at the final rename (taken
-/// while the copy ran), goes through `Worker::on_conflict`, which asks the job's `Ask`. Ticket 06's
-/// conflict dialog plugs in there: its `Ask` sends the question to the app as an event with a reply
-/// channel and waits, on this job's thread, for the person's choice (Keep both, Replace, Skip,
-/// apply to all). Until then every conflict is skipped.
+/// while the copy ran), goes through `Worker::on_conflict`, which asks the job's `Ask`. The app's
+/// `Ask` (`App::new`) sends the question to the app's conflict dialog and waits, on this job's
+/// thread, for the person's choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
+    /// Both stay: the pasted item takes Finder's "name 2".
+    KeepBoth,
+    /// The taken item goes to the Trash once the pasted one is ready to take its place.
+    Replace,
     Skip,
 }
 
+/// A choice, and whether it answers every later clash in the same job too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer {
+    pub choice: Resolution,
+    pub to_all: bool,
+}
+
+impl Answer {
+    pub fn once(choice: Resolution) -> Answer {
+        Answer { choice, to_all: false }
+    }
+}
+
 /// Answers a name clash: the item being pasted and the path that is taken.
-pub type Ask = Arc<dyn Fn(&Path, &Path) -> Resolution + Send + Sync>;
+pub type Ask = Arc<dyn Fn(&Path, &Path) -> Answer + Send + Sync>;
 
 /// A running job as the app shows it.
 pub struct JobView {
@@ -96,9 +116,9 @@ pub enum Event {
 /// Where jobs send their events: the app wraps them into its own channel.
 pub type Report = Arc<dyn Fn(Event) + Send + Sync>;
 
-/// The answer until ticket 06's dialog: every clash is skipped.
+/// Skips every clash: for callers with no one to ask.
 pub fn skip_all() -> Ask {
-    Arc::new(|_: &Path, _: &Path| Resolution::Skip)
+    Arc::new(|_: &Path, _: &Path| Answer::once(Resolution::Skip))
 }
 
 /// The app's handle on the jobs.
@@ -173,6 +193,7 @@ fn dispatch(fs: Arc<dyn Fs>, journal_dir: PathBuf, ask: Ask, cmds: Receiver<Cmd>
                     fs: fs.clone(),
                     journal: journal.clone(),
                     ask: ask.clone(),
+                    to_all: Cell::new(None),
                     cancel,
                     report: report.clone(),
                 };
@@ -195,6 +216,8 @@ struct Worker {
     fs: Arc<dyn Fs>,
     journal: Arc<Journal>,
     ask: Ask,
+    /// An answer given "to all": every later clash in this job takes it without asking.
+    to_all: Cell<Option<Resolution>>,
     cancel: Arc<AtomicBool>,
     report: Report,
 }
@@ -217,7 +240,17 @@ impl Worker {
                 message: self.fs.set_pasteboard(&text).err().map(|e| format!("Couldn't copy the path: {e:#}")),
                 touched: vec![],
             },
+            Job::Trash { items } => self.trash(&items),
         }
+    }
+
+    fn trash(&self, items: &[PathBuf]) -> Outcome {
+        let touched: BTreeSet<PathBuf> = items.iter().filter_map(|p| p.parent()).map(Path::to_path_buf).collect();
+        let message = match self.fs.trash(items) {
+            Ok(()) => format!("Moved {} to the Trash", count_or_name(items)),
+            Err(e) => format!("Couldn't move {} to the Trash: {e:#}", count_or_name(items)),
+        };
+        Outcome { message: Some(message), touched: touched.into_iter().collect() }
     }
 
     fn cancelled(&self) -> bool {
@@ -226,13 +259,39 @@ impl Worker {
 
     /// The one place a name clash is answered (see `Resolution`).
     fn on_conflict(&self, item: &Path, taken: &Path) -> Resolution {
-        (self.ask)(item, taken)
+        if let Some(r) = self.to_all.get() {
+            return r;
+        }
+        let a = (self.ask)(item, taken);
+        if a.to_all {
+            self.to_all.set(Some(a.choice));
+        }
+        a.choice
     }
 
-    /// A clash found mid-job, by a rename that would have replaced `target`.
-    fn clash(&self, item: &Path, target: &Path) -> Did {
-        match self.on_conflict(item, target) {
-            Resolution::Skip => Did::Skipped,
+    /// Renames `from` (the item itself, or its finished copy under a temp name) to `target`. A
+    /// name taken by then goes to `on_conflict`; `replace` trashes what holds it first.
+    fn place(&self, item: &Path, from: &Path, target: &Path, mut replace: bool) -> anyhow::Result<Did> {
+        let mut target = target.to_path_buf();
+        loop {
+            if replace && self.fs.stat(&target).is_some() {
+                if item.starts_with(&target) {
+                    anyhow::bail!("can't replace {}: it holds the item", name_of(&target));
+                }
+                self.fs.trash(std::slice::from_ref(&target))?;
+            }
+            match self.fs.rename(from, &target) {
+                Ok(()) => return Ok(Did::Done),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match self.on_conflict(item, &target) {
+                    Resolution::Skip => return Ok(Did::Skipped),
+                    Resolution::Replace => replace = true,
+                    Resolution::KeepBoth => {
+                        target = self.keep_both_name(item, &target);
+                        replace = false;
+                    }
+                },
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -249,19 +308,23 @@ impl Worker {
             if moving && home {
                 continue; // already here
             }
-            let target = if home { self.duplicate_name(item) } else { dest.join(name) };
+            let mut target = if home { self.duplicate_name(item) } else { dest.join(name) };
+            let mut replace = false;
             if self.fs.stat(&target).is_some() {
                 match self.on_conflict(item, &target) {
                     Resolution::Skip => {
                         skipped.push(name_of(item));
                         continue;
                     }
+                    Resolution::KeepBoth => target = self.keep_both_name(item, &target),
+                    Resolution::Replace => replace = true,
                 }
             }
             if let Some(p) = item.parent() {
                 touched.insert(p.to_path_buf());
             }
-            let result = if moving { self.move_one(item, &target) } else { self.copy_one(item, &target) };
+            let result =
+                if moving { self.move_one(item, &target, replace) } else { self.copy_one(item, &target, replace) };
             match result {
                 Ok(Did::Done) => done += 1,
                 Ok(Did::Skipped) => skipped.push(name_of(item)),
@@ -299,36 +362,34 @@ impl Worker {
             .expect("some name is free")
     }
 
+    /// Keep both's name for `item` beside the taken `target`: Finder's "name 2", "name 3"…
+    fn keep_both_name(&self, item: &Path, target: &Path) -> PathBuf {
+        let is_dir = self.fs.stat(item).is_some_and(|e| e.is_dir() && !e.link);
+        numbered(&*self.fs, target, is_dir)
+    }
+
     /// Same volume: a rename, so nothing is read (a cloud placeholder stays one). Across volumes:
     /// a copy, and only once it is complete, the source to the Trash.
-    fn move_one(&self, item: &Path, target: &Path) -> anyhow::Result<Did> {
+    fn move_one(&self, item: &Path, target: &Path, replace: bool) -> anyhow::Result<Did> {
         let dest = target.parent().unwrap_or(Path::new("/"));
         if self.fs.volume(item)? == self.fs.volume(dest)? {
-            return match self.fs.rename(item, target) {
-                Ok(()) => Ok(Did::Done),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(self.clash(item, target)),
-                Err(e) => Err(e.into()),
-            };
+            return self.place(item, item, target, replace);
         }
-        let did = self.copy_one(item, target)?;
+        let did = self.copy_one(item, target, replace)?;
         if matches!(did, Did::Done) {
             self.fs.trash(&[item.to_path_buf()])?;
         }
         Ok(did)
     }
 
-    /// Copies under a temp name beside the target, then renames it into place.
-    fn copy_one(&self, item: &Path, target: &Path) -> anyhow::Result<Did> {
+    /// Copies under a temp name beside the target, then renames it into place (`place`: a
+    /// Replace trashes the old item only now, once the copy is complete).
+    fn copy_one(&self, item: &Path, target: &Path, replace: bool) -> anyhow::Result<Did> {
         let dest = target.parent().unwrap_or(Path::new("/"));
         let temp = self.journal.temp_in(dest, self.id);
         let result = self.copy_tree(item, &temp);
         let did = match result {
-            Ok(()) if !self.cancelled() => match self.fs.rename(&temp, target) {
-                Ok(()) => Ok(Did::Done),
-                // Taken while we copied.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(self.clash(item, target)),
-                Err(e) => Err(e.into()),
-            },
+            Ok(()) if !self.cancelled() => self.place(item, &temp, target, replace),
             Ok(()) => Ok(Did::Cancelled),
             Err(_) if self.cancelled() => Ok(Did::Cancelled),
             Err(e) => Err(e.into()),
@@ -448,6 +509,17 @@ impl Journal {
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+/// `target` numbered as Finder's Keep both does: "name 2", "name 3"…, a file's number before its
+/// extension. The first name nothing holds.
+pub fn numbered(fs: &dyn Fs, target: &Path, is_dir: bool) -> PathBuf {
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    let (stem, ext) = match (is_dir, target.file_stem(), target.extension()) {
+        (false, Some(s), Some(e)) => (s.to_string_lossy().into_owned(), format!(".{}", e.to_string_lossy())),
+        _ => (name_of(target), String::new()),
+    };
+    (2..).map(|n| dir.join(format!("{stem} {n}{ext}"))).find(|p| fs.stat(p).is_none()).expect("some name is free")
 }
 
 fn name_of(p: &Path) -> String {
