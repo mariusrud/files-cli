@@ -1,0 +1,98 @@
+//! Enter's context menu and the key bar's hints. Both follow the keymap contract: Enter is the
+//! right-click menu, each row shows its key and that key works inside the menu; the key bar shows
+//! at most eight keys, only ones that work where you are.
+
+use std::path::PathBuf;
+
+use ratatui::crossterm::event::KeyEvent;
+
+use crate::actions::{self, Action, Action::*};
+use crate::app::{App, Overlay};
+
+/// The menu on one item: a row, or the open folder itself when it is empty.
+pub struct MenuView {
+    pub target: PathBuf,
+    pub title: String,
+    pub rows: Vec<Action>,
+    pub sel: usize,
+}
+
+/// Every row an item's menu can hold, in order, with its label. A row's key is its action's
+/// first key in `ACTIONS`; rows without one are menu-only.
+pub const ITEM_MENU: &[(Action, &str)] = &[
+    (Enter, "Go in"),
+    (OpenDefault, "Open"),
+    (Reveal, "Reveal in Finder"),
+    (OpenWith, "Open with…"),
+    (QuickLook, "Quick Look"),
+];
+
+pub fn label(a: Action) -> &'static str {
+    ITEM_MENU.iter().find(|(x, _)| *x == a).map(|(_, l)| *l).unwrap_or(actions::def_of(a).name)
+}
+
+impl App {
+    /// Enter: the highlighted item's menu, or on an empty folder the folder's own.
+    pub(crate) fn open_menu(&mut self) {
+        let (target, go_in) = match self.selected() {
+            Some(e) => (self.cwd.join(&e.name), e.is_dir()),
+            None => (self.cwd.clone(), false),
+        };
+        let title = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+        let rows = ITEM_MENU.iter().map(|(a, _)| *a).filter(|a| go_in || *a != Enter).collect();
+        self.overlay = Some(Overlay::Menu(MenuView { target, title, rows, sel: 0 }));
+    }
+
+    pub(crate) fn menu_key(&mut self, mut m: MenuView, k: KeyEvent) {
+        match actions::lookup(k) {
+            Some(Cancel | Parent) => return,
+            Some(Quit) => {
+                self.quit = true;
+                return;
+            }
+            Some(Up) => m.sel = m.sel.saturating_sub(1),
+            Some(Down) => m.sel = (m.sel + 1).min(m.rows.len() - 1),
+            Some(Top) => m.sel = 0,
+            Some(Bottom) => m.sel = m.rows.len() - 1,
+            Some(Menu) => return self.menu_run(&m, m.rows[m.sel]),
+            Some(a) if m.rows.contains(&a) => return self.menu_run(&m, a),
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Menu(m));
+    }
+
+    fn menu_run(&mut self, m: &MenuView, a: Action) {
+        match a {
+            // The menu's item is the highlighted row, so going in is `l`.
+            Enter => self.run(Enter),
+            _ => self.run_on(a, &m.target),
+        }
+    }
+
+    /// The key bar: up to seven keys that work where you are, most useful first, then `? keys`.
+    pub fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        match &self.overlay {
+            Some(Overlay::Menu(_)) => return vec![("enter", "pick"), ("esc", "close")],
+            Some(Overlay::Help { .. }) => return vec![("esc", "close")],
+            None => {}
+        }
+        let mut h: Vec<(&str, &str)> = Vec::new();
+        if self.selected().is_some_and(|e| e.is_dir()) {
+            h.push(("l", "go in"));
+        }
+        h.push(("enter", "more"));
+        if self.can_go_up() {
+            h.push(("h", "up"));
+        }
+        if self.has_back() {
+            h.push(("H", "back"));
+        }
+        if self.has_forward() {
+            h.push(("L", "forward"));
+        }
+        h.extend([("o", "open"), ("O", "reveal"), ("q", "quit")]);
+        h.truncate(7);
+        h.push(("?", "keys"));
+        h
+    }
+}

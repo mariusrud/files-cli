@@ -1,0 +1,235 @@
+//! Drawing: three columns (parent | current | preview), the status line, the key bar and the
+//! overlays. Terminal-native, as `atlas` is: the 16 ANSI colours only, no painted background, no
+//! Nerd Font icons, and the real terminal cursor on the highlighted row.
+//!
+//! Below 100 columns the parent column hides; below 60 the preview hides too.
+
+use std::path::Path;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+use crate::actions;
+use crate::app::{App, Listing, Overlay};
+use crate::fs::{Entry, Kind, ListError};
+use crate::menu::{self, MenuView};
+use crate::state::tilde;
+
+pub const PARENT_MIN_WIDTH: u16 = 100;
+pub const PREVIEW_MIN_WIDTH: u16 = 60;
+
+const DIR: Color = Color::Blue;
+const DIM: Color = Color::DarkGray;
+const LINK: Color = Color::Cyan;
+const WARN: Color = Color::Yellow;
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let bar = u16::from(app.state.show_keys);
+    let [main, status, keys] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bar)]).areas(area);
+    app.rows = main.height as usize;
+    let cursor = draw_columns(f, app, main);
+    draw_status(f, app, status);
+    if bar == 1 {
+        draw_keys(f, app, keys);
+    }
+    let cursor = match &app.overlay {
+        Some(Overlay::Menu(m)) => draw_menu(f, m, area),
+        Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
+        None => cursor,
+    };
+    if let Some(p) = cursor {
+        f.set_cursor_position(p);
+    }
+}
+
+fn draw_columns(f: &mut Frame, app: &mut App, area: Rect) -> Option<Position> {
+    let w = area.width;
+    let (parent, current, preview) = if w >= PARENT_MIN_WIDTH {
+        let [a, b, c] =
+            Layout::horizontal([Constraint::Ratio(1, 5), Constraint::Ratio(2, 5), Constraint::Ratio(2, 5)]).areas(area);
+        (Some(a), b, Some(c))
+    } else if w >= PREVIEW_MIN_WIDTH {
+        let [b, c] = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
+        (None, b, Some(c))
+    } else {
+        (None, area, None)
+    };
+    if let (Some(r), Some(p)) = (parent, app.cwd.parent().map(Path::to_path_buf)) {
+        let sel = app.cursor_in(&p);
+        column(f, app, &p, r, Some(sel), false);
+    }
+    let cwd = app.cwd.clone();
+    let sel = app.cursor();
+    let cursor = column(f, app, &cwd, current, Some(sel), true);
+    // A folder previews its listing; file previews come later.
+    if let (Some(r), Some(d)) = (preview, app.preview_dir()) {
+        column(f, app, &d, r, None, false);
+    }
+    cursor
+}
+
+/// What a column says instead of rows: loading, a denial, gone, or empty.
+pub fn notice(listing: Option<&Listing>) -> Option<Vec<String>> {
+    Some(match listing {
+        None | Some(Listing::Loading) => vec!["loading…".into()],
+        Some(Listing::Failed(ListError::Privacy)) => vec![
+            "No access: macOS privacy blocks this folder.".into(),
+            "Give Rex Server Full Disk Access in System Settings › Privacy & Security.".into(),
+        ],
+        Some(Listing::Failed(ListError::Denied)) => vec!["Permission denied: you can't read this folder.".into()],
+        Some(Listing::Failed(ListError::Gone)) => vec!["This folder is gone.".into()],
+        Some(Listing::Failed(ListError::Other(e))) => vec![e.clone()],
+        Some(Listing::Ready(v)) if v.is_empty() => vec!["empty".into()],
+        Some(Listing::Ready(_)) => return None,
+    })
+}
+
+/// One column of rows. `sel` highlights a row; `focus` marks the current column, where the
+/// terminal cursor goes. Returns the cursor's position.
+fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usize>, focus: bool) -> Option<Position> {
+    // One space of gutter between columns.
+    let inner = Rect { width: area.width.saturating_sub(1), ..area };
+    if let Some(lines) = notice(app.listing(dir)) {
+        let style = if matches!(app.listing(dir), Some(Listing::Failed(_))) { WARN } else { DIM };
+        let text: Vec<Line> = lines.into_iter().map(|l| Line::from(l).fg(style)).collect();
+        f.render_widget(Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+        return None;
+    }
+    let h = inner.height as usize;
+    let entries = app.entries(dir);
+    let n = entries.len();
+    // Scroll only when the highlighted row would leave the view.
+    let mut off = app.offsets.get(dir).copied().unwrap_or(0).min(n.saturating_sub(1));
+    if let Some(s) = sel {
+        if s < off {
+            off = s;
+        } else if h > 0 && s >= off + h {
+            off = s + 1 - h;
+        }
+    }
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .skip(off)
+        .take(h)
+        .map(|(i, e)| entry_line(e, inner.width as usize, sel == Some(i)))
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    app.offsets.insert(dir.to_path_buf(), off);
+    match sel {
+        Some(s) if focus && s >= off && s < off + h => Some(Position::new(inner.x, inner.y + (s - off) as u16)),
+        _ => None,
+    }
+}
+
+/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`.
+fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
+    let mut name = e.name.clone();
+    if e.is_dir() {
+        name.push('/');
+    }
+    if e.link {
+        name.push_str(" →");
+    }
+    let name = truncate(&name, width);
+    let pad = width.saturating_sub(name.width());
+    let mut style = match (e.kind, e.link) {
+        (Kind::Dir, _) => Style::new().fg(DIR),
+        (Kind::Other, true) => Style::new().fg(Color::Red),
+        (_, true) => Style::new().fg(LINK),
+        _ => Style::new(),
+    };
+    if selected {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    Line::from(Span::styled(format!("{name}{}", " ".repeat(pad)), style))
+}
+
+fn truncate(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.width() + 2 > w {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::from(tilde(&app.cwd)).bold()];
+    if let Some(Listing::Ready(v)) = app.listing(&app.cwd) {
+        spans.push(Span::from(format!("  {} items", v.len())).fg(DIM));
+    }
+    if let Some(m) = &app.message {
+        spans.push(Span::from(format!("  {m}")));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = Vec::new();
+    for (k, what) in app.hints() {
+        spans.push(Span::from(k).bold());
+        spans.push(Span::from(format!(" {what}   ")).fg(DIM));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn popup(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn draw_menu(f: &mut Frame, m: &MenuView, area: Rect) -> Option<Position> {
+    let rows: Vec<(String, String)> = m
+        .rows
+        .iter()
+        .map(|a| {
+            let key = actions::def_of(*a).keys.first().map(actions::key_label).unwrap_or_default();
+            (menu::label(*a).to_string(), key)
+        })
+        .collect();
+    let w = rows.iter().map(|(l, k)| l.width() + k.width() + 6).max().unwrap_or(10).max(m.title.width() + 4) as u16;
+    let r = popup(area, w.max(24), rows.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", m.title));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let iw = inner.width as usize;
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (l, k))| {
+            let pad = iw.saturating_sub(l.width() + k.width() + 2);
+            let text = format!(" {l}{}{k} ", " ".repeat(pad));
+            let style = if i == m.sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    Some(Position::new(inner.x, inner.y + m.sel as u16))
+}
+
+fn draw_help(f: &mut Frame, scroll: usize, area: Rect) -> Option<Position> {
+    let lines = actions::help_lines();
+    let r = popup(area, 80, area.height.saturating_sub(2));
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(" Keys (? or Esc closes) ");
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let text: Vec<Line> = lines.into_iter().skip(scroll).map(Line::from).collect();
+    f.render_widget(Paragraph::new(text), inner);
+    None
+}
