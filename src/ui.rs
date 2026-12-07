@@ -14,9 +14,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
-use crate::app::{App, Listing, Overlay};
+use crate::app::{App, Listing, Overlay, SettingsView};
 use crate::fs::{Entry, Kind, ListError};
+use crate::listing;
 use crate::menu::{self, MenuView};
+use crate::settings;
 use crate::state::tilde;
 
 pub const PARENT_MIN_WIDTH: u16 = 100;
@@ -35,7 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bar)]).areas(area);
     app.rows = main.height as usize;
     let cursor = draw_columns(f, app, main);
-    draw_status(f, app, status);
+    let cursor = draw_status(f, app, status).or(cursor);
     if bar == 1 {
         draw_keys(f, app, keys);
     }
@@ -43,6 +45,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Menu(m)) => draw_menu(f, m, area),
         Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
         Some(Overlay::Jobs { sel }) => draw_jobs(f, app, *sel, area),
+        Some(Overlay::Settings(v)) => draw_settings(f, app, v, area),
         None => cursor,
     };
     if let Some(p) = cursor {
@@ -97,7 +100,10 @@ pub fn notice(listing: Option<&Listing>) -> Option<Vec<String>> {
 fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usize>, focus: bool) -> Option<Position> {
     // One space of gutter between columns.
     let inner = Rect { width: area.width.saturating_sub(1), ..area };
-    if let Some(lines) = notice(app.listing(dir)) {
+    if let Some(mut lines) = notice(app.listing(dir)) {
+        if focus && !app.filter.is_empty() && lines == ["empty"] {
+            lines = vec![format!("no match for /{}", app.filter)];
+        }
         let style = if matches!(app.listing(dir), Some(Listing::Failed(_))) { WARN } else { DIM };
         let text: Vec<Line> = lines.into_iter().map(|l| Line::from(l).fg(style)).collect();
         f.render_widget(Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }), inner);
@@ -106,6 +112,9 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     let h = inner.height as usize;
     let entries = app.entries(dir);
     let n = entries.len();
+    // The current column carries the active sort's field (date or size), when it fits.
+    let sort = app.state.sort;
+    let extra = focus && inner.width >= 30;
     // Scroll only when the highlighted row would leave the view.
     let mut off = app.offsets.get(dir).copied().unwrap_or(0).min(n.saturating_sub(1));
     if let Some(s) = sel {
@@ -122,7 +131,8 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
         .take(h)
         .map(|(i, e)| {
             let picked = app.selection.contains(&dir.join(&e.name));
-            entry_line(e, inner.width as usize, sel == Some(i), picked)
+            let field = if extra { listing::extra(e, sort) } else { None };
+            entry_line(e, field, inner.width as usize, sel == Some(i), picked)
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
@@ -133,9 +143,10 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     }
 }
 
-/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`.
-/// A selected row (`picked`) is in the selection colour, bold.
-fn entry_line(e: &Entry, width: usize, selected: bool, picked: bool) -> Line<'static> {
+/// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`, and the
+/// sort's field right-aligned after the name. A selected row (`picked`) is in the selection
+/// colour, bold.
+fn entry_line(e: &Entry, field: Option<String>, width: usize, selected: bool, picked: bool) -> Line<'static> {
     let mut name = e.name.clone();
     if e.is_dir() {
         name.push('/');
@@ -143,8 +154,9 @@ fn entry_line(e: &Entry, width: usize, selected: bool, picked: bool) -> Line<'st
     if e.link {
         name.push_str(" →");
     }
-    let name = truncate(&name, width);
-    let pad = width.saturating_sub(name.width());
+    let field = field.map(|f| format!("  {f:>16}")).unwrap_or_default();
+    let name = truncate(&name, width.saturating_sub(field.width()));
+    let pad = width.saturating_sub(name.width() + field.width());
     let mut style = match (e.kind, e.link) {
         (Kind::Dir, _) => Style::new().fg(DIR),
         (Kind::Other, true) => Style::new().fg(Color::Red),
@@ -157,7 +169,7 @@ fn entry_line(e: &Entry, width: usize, selected: bool, picked: bool) -> Line<'st
     if selected {
         style = style.add_modifier(Modifier::REVERSED);
     }
-    Line::from(Span::styled(format!("{name}{}", " ".repeat(pad)), style))
+    Line::from(Span::styled(format!("{name}{}{field}", " ".repeat(pad)), style))
 }
 
 fn truncate(s: &str, w: usize) -> String {
@@ -175,10 +187,35 @@ fn truncate(s: &str, w: usize) -> String {
     out
 }
 
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+fn truncate_left(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        if tail.iter().collect::<String>().width() + 2 > w {
+            break;
+        }
+        tail.push(c);
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
+}
+
+/// The status line: where you are, the count, the filter and a message. Returns the cursor's
+/// position while the filter is typed.
+fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     let mut spans = vec![Span::from(tilde(&app.cwd)).bold()];
     if let Some(Listing::Ready(v)) = app.listing(&app.cwd) {
         spans.push(Span::from(format!("  {} items", v.len())).fg(DIM));
+    }
+    let mut cursor = None;
+    if app.filtering || !app.filter.is_empty() {
+        spans.push(Span::from("  /"));
+        spans.push(Span::from(app.filter.clone()).bold());
+        if app.filtering {
+            let w: usize = spans.iter().map(|s| s.content.width()).sum();
+            cursor = Some(Position::new(area.x + w.min(area.width as usize) as u16, area.y));
+        }
     }
     if !app.selection.is_empty() {
         spans.push(Span::from(format!("  {} selected", app.selection.len())).fg(SELECTED));
@@ -197,6 +234,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::from(format!("  {m}")));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+    cursor
 }
 
 fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
@@ -281,4 +319,44 @@ fn draw_help(f: &mut Frame, scroll: usize, area: Rect) -> Option<Position> {
     let text: Vec<Line> = lines.into_iter().skip(scroll).map(Line::from).collect();
     f.render_widget(Paragraph::new(text), inner);
     None
+}
+
+/// The settings page: favorites `1`–`9`, each dimmed and marked when its folder is missing.
+fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Option<Position> {
+    let r = popup(area, 90, settings::FAVORITES as u16 + 5);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(format!(" Settings · {} ", tilde(&app.settings_path)));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let mut lines = vec![Line::from(" Favorites").bold()];
+    let mut cursor = None;
+    for n in 1..=settings::FAVORITES {
+        let sel = v.sel + 1 == n;
+        let (mark, value, style) = match (&v.editing, sel) {
+            (Some(buf), true) => ("", buf.as_str(), Style::new()),
+            _ => match app.settings.favorite(n) {
+                "" => ("", "(none)", Style::new().fg(DIM)),
+                fav if settings::resolve(app.fs.as_ref(), fav).is_none() => ("missing  ", fav, Style::new().fg(DIM)),
+                fav => ("", fav, Style::new()),
+            },
+        };
+        // A long path keeps its end, the folder's own name.
+        let room = (inner.width as usize).saturating_sub(5 + mark.width());
+        let text = format!(" {n}  {mark}{}", truncate_left(value, room));
+        if sel {
+            let x = if v.editing.is_some() { text.width() } else { 0 };
+            cursor = Some(Position::new(inner.x + x.min(inner.width as usize) as u16, inner.y + lines.len() as u16));
+        }
+        let style = if sel && v.editing.is_none() { style.add_modifier(Modifier::REVERSED) } else { style };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines.push(Line::from(""));
+    let help = if v.editing.is_some() {
+        " Enter saves · Esc cancels · Ctrl-U clears"
+    } else {
+        " Enter edits · Esc closes · saved at once"
+    };
+    lines.push(Line::from(help).fg(DIM));
+    f.render_widget(Paragraph::new(lines), inner);
+    cursor
 }

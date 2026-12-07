@@ -19,12 +19,17 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
   `Worker::on_conflict` is where 06's paste-conflict dialog plugs in. `src/selection.rs`: the selection, by path.
   `src/clipboard.rs`: the app's clipboard, paste and `C`.
 - `src/app.rs` (state, keys, listing off the UI thread), `src/ui.rs` (drawing), `src/tui.rs` (terminal loop).
-- `src/state.rs`: runtime state (`~/.local/state/files/`).
+- `src/listing.rs`: what a listing shows: natural order, the sorts `t` cycles and their field, hidden files, the
+  `/` filter's match.
+- `src/state.rs`: runtime state (`~/.local/state/files/`: last folder, sort, hidden, key bar).
+  `src/settings.rs`: the settings page's choices (`~/.config/files/settings.toml`: favorites).
 - `src/main.rs`: the command line (`files [path]`, `--cwd-file` for `fs`).
 
 ## Invariants
 
 - Listing never runs on the UI thread: `App::request`; `tests/tui.rs::a_slow_folder_shows_loading_and_keys_still_move`.
+  Sizes and dates are read only when the sort shows them (`Sort::needs_stat`); a key that changes the sort,
+  hidden files or the filter re-applies them to listings already read (`App::reshow`).
 - Copies and moves never run on the UI thread, and never leave a partial item under its real name: a temp name
   renamed into place, swept on the next start if a run dies; `tests/jobs.rs`.
 - Tests drive the app with keys on a scratch folder and read the screen; the Mac-only parts of `Fs` are fakes

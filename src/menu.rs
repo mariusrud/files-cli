@@ -82,6 +82,9 @@ impl App {
             Some(Overlay::Menu(_)) => return vec![("enter", "pick"), ("esc", "close")],
             Some(Overlay::Help { .. }) => return vec![("esc", "close")],
             Some(Overlay::Jobs { .. }) => return vec![("enter", "cancel job"), ("esc", "close")],
+            Some(Overlay::Settings(v)) if v.editing.is_some() => return vec![("enter", "save"), ("esc", "cancel")],
+            Some(Overlay::Settings(_)) => return vec![("enter", "edit"), ("esc", "close")],
+            None if self.filtering => return vec![("enter", "keep filter"), ("esc", "clear filter")],
             None => {}
         }
         let mut h: Vec<(&str, &str)> = Vec::new();
@@ -105,7 +108,9 @@ impl App {
         if self.jobs.running().next().is_some() {
             h.push(("T", "jobs"));
         }
-        if picked || self.clipboard.is_some() {
+        if !self.filter.is_empty() {
+            h.push(("esc", "clear filter"));
+        } else if picked || self.clipboard.is_some() {
             h.push(("esc", "clear"));
         }
         if self.can_go_up() {

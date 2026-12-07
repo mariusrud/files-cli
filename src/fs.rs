@@ -6,6 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 /// What a row is. A symlink is the kind of its target, with `link` set; a broken link is `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,10 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub link: bool,
+    /// Bytes and date modified (a symlink's target's), filled by `Fs::stat` only when the sort
+    /// needs them; otherwise 0 and `None`. Folders' sizes are ignored.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
 }
 
 impl Entry {
@@ -67,10 +72,25 @@ pub trait Fs: Send + Sync {
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
 
+    /// What is at `path`, `None` when nothing is: a symlink is itself (`link` set, the kind of
+    /// its target), with its target's size and date modified. Reading metadata never downloads a
+    /// cloud placeholder. The sort reads size and date through it; jobs read what a name holds.
+    fn stat(&self, path: &Path) -> Option<Entry> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let link = m.file_type().is_symlink();
+        let target = if link { std::fs::metadata(path).ok() } else { Some(m.clone()) };
+        let kind = match &target {
+            Some(t) if t.is_dir() => Kind::Dir,
+            Some(t) if t.is_file() => Kind::File,
+            _ => Kind::Other,
+        };
+        let shown = target.as_ref().unwrap_or(&m);
+        Some(Entry { name, kind, link, size: shown.len(), modified: shown.modified().ok() })
+    }
+
     // ---- for jobs (`jobs.rs`) and the clipboard ----
 
-    /// What is at `path`, without following a final symlink; `None` when nothing is.
-    fn stat(&self, path: &Path) -> Option<Entry>;
     /// Which volume `path` is on: a move across volumes is a copy, then a trash.
     fn volume(&self, path: &Path) -> io::Result<u64>;
     /// Renames within a volume. Never replaces: an existing `to` fails with `AlreadyExists`.
@@ -111,7 +131,8 @@ impl Fs for LocalFs {
         let mut out = Vec::new();
         for de in rd {
             let de = de.map_err(|e| ListError::from_io(&e))?;
-            // The directory entry's own type: no stat per row, except for symlinks.
+            // The directory entry's own type: no stat per row, except for symlinks. Size and date
+            // come from `Fs::stat`, only when the sort needs them.
             let Ok(ft) = de.file_type() else { continue };
             let name = de.file_name().to_string_lossy().into_owned();
             let (kind, link) = if ft.is_symlink() {
@@ -128,7 +149,8 @@ impl Fs for LocalFs {
             } else {
                 (Kind::Other, false)
             };
-            out.push(Entry { name, kind, link });
+            let (size, modified) = (0, None);
+            out.push(Entry { name, kind, link, size, modified });
         }
         Ok(out)
     }
@@ -172,26 +194,6 @@ impl Fs for LocalFs {
 
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         spawn(Command::new("qlmanage").arg("-p").arg(path))
-    }
-
-    fn stat(&self, path: &Path) -> Option<Entry> {
-        let m = std::fs::symlink_metadata(path).ok()?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (kind, link) = if m.file_type().is_symlink() {
-            let kind = match std::fs::metadata(path) {
-                Ok(t) if t.is_dir() => Kind::Dir,
-                Ok(t) if t.is_file() => Kind::File,
-                _ => Kind::Other,
-            };
-            (kind, true)
-        } else if m.is_dir() {
-            (Kind::Dir, false)
-        } else if m.is_file() {
-            (Kind::File, false)
-        } else {
-            (Kind::Other, false)
-        };
-        Some(Entry { name, kind, link })
     }
 
     fn volume(&self, path: &Path) -> io::Result<u64> {
