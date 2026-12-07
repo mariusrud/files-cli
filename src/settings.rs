@@ -74,16 +74,23 @@ impl Settings {
     }
 }
 
-/// Where a favorite points, when that folder exists.
-pub fn resolve(fs: &dyn Fs, favorite: &str) -> Option<PathBuf> {
-    let path = match favorite {
-        "" => return None,
+/// A typed path with `~` for home.
+pub fn expand(p: &str) -> PathBuf {
+    match p {
         "~" => home(),
         f => match f.strip_prefix("~/") {
             Some(rest) => home().join(rest),
             None => PathBuf::from(f),
         },
-    };
+    }
+}
+
+/// Where a favorite points, when that folder exists.
+pub fn resolve(fs: &dyn Fs, favorite: &str) -> Option<PathBuf> {
+    if favorite.is_empty() {
+        return None;
+    }
+    let path = expand(favorite);
     let name = path.file_name()?.to_string_lossy().into_owned();
     let path = match name.split_once('*') {
         None => path,

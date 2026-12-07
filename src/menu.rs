@@ -89,6 +89,16 @@ impl App {
             Some(Overlay::Help { .. }) => return vec![("esc", "close")],
             Some(Overlay::Settings(v)) if v.editing.is_some() => return vec![("enter", "save"), ("esc", "cancel")],
             Some(Overlay::Settings(_)) => return vec![("enter", "edit"), ("esc", "close")],
+            Some(Overlay::Find(v)) if v.editing && v.is_path() => return vec![("enter", "go"), ("esc", "close")],
+            Some(Overlay::Find(v)) if v.editing => return vec![("enter", "search"), ("esc", "close")],
+            Some(Overlay::Find(v)) => {
+                let mut h = vec![("enter", "jump")];
+                if v.mode == crate::find::Mode::Spotlight {
+                    h.push(("f", "walk this tree"));
+                }
+                h.extend([("backspace", "edit"), ("esc", "close")]);
+                return h;
+            }
             None if self.filtering => return vec![("enter", "keep filter"), ("esc", "clear filter")],
             None => {}
         }
@@ -97,6 +107,7 @@ impl App {
             h.push(("l", "go in"));
         }
         h.push(("enter", "more"));
+        h.push(("f", "find"));
         if !self.filter.is_empty() {
             h.push(("esc", "clear filter"));
         }

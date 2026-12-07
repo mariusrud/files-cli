@@ -9,12 +9,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::actions::{self, Action};
+use crate::find::{self, FindView, Found, Mode};
 use crate::fs::{Cloud, Entry, Fs, ListError};
 use crate::listing::{self, Sort};
 use crate::menu::MenuView;
@@ -32,6 +34,7 @@ pub enum Overlay {
     Menu(MenuView),
     Settings(SettingsView),
     Help { scroll: usize },
+    Find(FindView),
 }
 
 /// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
@@ -55,6 +58,8 @@ enum Done {
     Sized(PathBuf, u64),
     /// A download or remove-download finished: the item to look at afresh, and what to say.
     Fetched(PathBuf, String),
+    /// A find's results, for the search numbered so (`App::search`).
+    Found(u64, Result<Vec<Found>, String>),
 }
 
 /// How often the open folder is checked for having vanished (live refresh replaces this).
@@ -97,6 +102,10 @@ pub struct App {
     sizing: HashSet<PathBuf>,
     /// Downloads and remove-downloads running.
     fetching: usize,
+    /// The latest find (`App::search`): its number, its stop flag, and whether it is running.
+    search_gen: u64,
+    search_stop: Arc<AtomicBool>,
+    searching: bool,
 }
 
 impl App {
@@ -135,6 +144,9 @@ impl App {
             sizes: HashMap::new(),
             sizing: HashSet::new(),
             fetching: 0,
+            search_gen: 0,
+            search_stop: Arc::new(AtomicBool::new(false)),
+            searching: false,
         };
         let mut dir = start.to_path_buf();
         if !app.fs.is_dir(&dir) {
@@ -220,6 +232,15 @@ impl App {
                 self.sizing.remove(&p);
                 self.sizes.insert(p, n);
             }
+            Done::Found(n, found) if n == self.search_gen => {
+                self.searching = false;
+                if let Some(Overlay::Find(v)) = &mut self.overlay {
+                    v.searching = false;
+                    v.sel = 0;
+                    v.results = Some(found);
+                }
+            }
+            Done::Found(..) => {}
             Done::Fetched(p, said) => {
                 self.fetching -= 1;
                 self.message = Some(said);
@@ -243,7 +264,11 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        !(self.in_flight.is_empty() && self.looking.is_empty() && self.sizing.is_empty() && self.fetching == 0)
+        !(self.in_flight.is_empty()
+            && self.looking.is_empty()
+            && self.sizing.is_empty()
+            && self.fetching == 0
+            && !self.searching)
     }
 
     /// Waits for all background work in flight (tests, and nothing else).
@@ -461,6 +486,57 @@ impl App {
     }
 
     /// Goes somewhere new: history remembers where you were.
+    /// A find's result: its folder, with it highlighted (hidden files shown for a dotfile, the
+    /// filter dropped so it can't hide it).
+    pub(crate) fn jump_to(&mut self, path: &Path) {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with('.') && !self.state.show_hidden {
+            self.toggle_hidden();
+        }
+        self.clear_filter();
+        self.marks.insert(parent.to_path_buf(), (name, 0));
+        if parent == self.cwd {
+            self.request_preview();
+        } else {
+            self.visit(parent.to_path_buf());
+        }
+    }
+
+    /// Runs `v`'s search off the UI thread, stopping any still running; `Done::Found` brings
+    /// the results.
+    pub(crate) fn search(&mut self, v: &mut FindView) {
+        self.search_stop.store(true, Ordering::Relaxed);
+        self.search_stop = Arc::new(AtomicBool::new(false));
+        self.search_gen += 1;
+        self.searching = true;
+        (v.searching, v.results, v.sel) = (true, None, 0);
+        let (fs, tx, stop, n) = (self.fs.clone(), self.tx.clone(), self.search_stop.clone(), self.search_gen);
+        let (mode, root, q) = (v.mode, v.root.clone(), v.query.trim().to_string());
+        std::thread::spawn(move || {
+            let named = |v: Vec<PathBuf>| v.into_iter().map(|path| Found { path, line: None }).collect();
+            let found = match mode {
+                Mode::Spotlight => fs
+                    .spotlight(&q, &stop)
+                    .map(|v| named(find::rank(v, &root, &crate::settings::expand("~"))))
+                    .map_err(|e| format!("Spotlight: {e:#}")),
+                Mode::Walk => Ok(named(fs.walk(&root, &q, &stop))),
+                Mode::Contents => fs
+                    .grep(&root, &q, &stop)
+                    .map(|v| v.into_iter().map(|h| Found { path: h.path, line: Some((h.line, h.text)) }).collect())
+                    .map_err(|e| format!("{e:#}")),
+            };
+            let _ = tx.send(Done::Found(n, found));
+        });
+    }
+
+    /// Stops a running find; its results, if they come, are dropped.
+    pub(crate) fn stop_search(&mut self) {
+        self.search_stop.store(true, Ordering::Relaxed);
+        self.search_gen += 1;
+        self.searching = false;
+    }
+
     pub fn visit(&mut self, dir: PathBuf) {
         if dir == self.cwd {
             return;
@@ -542,6 +618,7 @@ impl App {
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
             Some(Overlay::Settings(v)) => return self.settings_key(v, k),
+            Some(Overlay::Find(v)) => return self.find_key(v, k),
             None => {}
         }
         if self.filtering {
@@ -701,6 +778,8 @@ impl App {
                 let _ = self.state.save_to(&self.state_path);
             }
             Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Find => self.open_find(Mode::Spotlight),
+            SearchContents => self.open_find(Mode::Contents),
             Quit => self.quit = true,
         }
     }

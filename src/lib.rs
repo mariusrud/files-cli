@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod app;
+pub mod find;
 pub mod fs;
 pub mod listing;
 pub mod menu;

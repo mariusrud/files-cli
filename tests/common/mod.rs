@@ -7,11 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use files::app::App;
-use files::fs::{Cloud, Entry, Fs, ListError, LocalFs, Meta};
+use files::fs::{Cloud, Entry, Fs, Hit, ListError, LocalFs, Meta};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -33,6 +34,8 @@ pub struct Fakes {
     pub reads: Mutex<Vec<PathBuf>>,
     /// Folders whose size takes this long to compute.
     pub slow_size: Mutex<HashMap<PathBuf, Duration>>,
+    /// What the fake Spotlight has indexed; each query is recorded in `host` as `spotlight:<name>`.
+    pub spotlight: Mutex<Vec<PathBuf>>,
 }
 
 pub struct FakeFs(pub Arc<Fakes>);
@@ -91,6 +94,26 @@ impl Fs for FakeFs {
             std::thread::sleep(d);
         }
         LocalFs.dir_size(path)
+    }
+    fn spotlight(&self, name: &str, _stop: &AtomicBool) -> anyhow::Result<Vec<PathBuf>> {
+        self.0.host.lock().unwrap().push(format!("spotlight:{name}"));
+        let name = name.to_lowercase();
+        let indexed = self.0.spotlight.lock().unwrap();
+        Ok(indexed
+            .iter()
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&name)))
+            .cloned()
+            .collect())
+    }
+    /// Real ripgrep on the scratch tree, as `files` runs it: under the I/O guard, so a
+    /// placeholder's read fails (`EDEADLK`) and nothing of it is read or found. The scratch
+    /// "placeholders" are ordinary files, so the fake drops their hits as the guard would.
+    fn grep(&self, root: &Path, text: &str, stop: &AtomicBool) -> anyhow::Result<Vec<Hit>> {
+        files::fs::guard_io()?;
+        let dataless = self.0.dataless.lock().unwrap().clone();
+        let mut hits = LocalFs.grep(root, text, stop)?;
+        hits.retain(|h| !dataless.contains(&h.path));
+        Ok(hits)
     }
     fn download(&self, path: &Path) -> anyhow::Result<()> {
         self.record("download", path)?;
