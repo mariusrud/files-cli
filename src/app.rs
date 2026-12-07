@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action};
+use crate::clipboard::Clip;
 use crate::fs::{Entry, Fs, ListError};
+use crate::jobs::{Jobs, Outcome};
 use crate::menu::MenuView;
+use crate::selection::Selection;
 use crate::state::{State, tilde};
 
 pub enum Listing {
@@ -27,7 +30,13 @@ pub enum Listing {
 
 pub enum Overlay {
     Menu(MenuView),
-    Help { scroll: usize },
+    Help {
+        scroll: usize,
+    },
+    /// `T`: the running jobs; Enter cancels the highlighted one.
+    Jobs {
+        sel: usize,
+    },
 }
 
 type Listed = (PathBuf, Result<Vec<Entry>, ListError>);
@@ -46,6 +55,10 @@ pub struct App {
     forward: Vec<PathBuf>,
     pub overlay: Option<Overlay>,
     pub message: Option<String>,
+    pub selection: Selection,
+    pub clipboard: Option<Clip>,
+    /// Copies and moves in the background: the only way the app reaches them.
+    pub jobs: Jobs,
     pub quit: bool,
     pub state: State,
     state_path: PathBuf,
@@ -64,7 +77,9 @@ impl App {
     pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf) -> App {
         let (tx, rx) = channel();
         let state = State::load_from(&state_path);
+        let journal = state_path.parent().unwrap_or(Path::new("/")).join("temp-names");
         let mut app = App {
+            jobs: Jobs::new(fs.clone(), journal),
             fs,
             cwd: PathBuf::from("/"),
             listings: HashMap::new(),
@@ -74,6 +89,8 @@ impl App {
             forward: vec![],
             overlay: None,
             message: None,
+            selection: Selection::default(),
+            clipboard: None,
             quit: false,
             state,
             state_path,
@@ -129,14 +146,38 @@ impl App {
         }
     }
 
-    /// Takes finished listings without waiting. True when anything changed.
+    /// Takes finished listings and job reports without waiting. True when anything changed.
     pub fn poll(&mut self) -> bool {
         let mut any = false;
         while let Ok(l) = self.rx.try_recv() {
             self.accept(l);
             any = true;
         }
+        for o in self.jobs.poll() {
+            self.job_done(o);
+        }
         any
+    }
+
+    /// A job finished: say so, and list the folders it changed afresh.
+    fn job_done(&mut self, o: Outcome) {
+        if o.message.is_some() {
+            self.message = o.message;
+        }
+        for d in o.touched {
+            if self.listings.contains_key(&d) {
+                self.in_flight.remove(&d);
+                self.request(&d);
+            }
+        }
+    }
+
+    /// Waits for every job, then the listings they refreshed (tests, and nothing else).
+    pub fn wait_jobs(&mut self) {
+        for o in self.jobs.wait() {
+            self.job_done(o);
+        }
+        self.wait();
     }
 
     /// Waits for every listing in flight (tests, and nothing else).
@@ -209,6 +250,12 @@ impl App {
         let Some(e) = self.entries(&self.cwd).get(i) else { return };
         self.marks.insert(self.cwd.clone(), (e.name.clone(), i));
         self.request_preview();
+    }
+
+    /// Highlights row `i`, clamped to the listing.
+    pub(crate) fn move_to(&mut self, i: usize) {
+        let n = self.entries(&self.cwd).len();
+        self.set_cursor(i.min(n.saturating_sub(1)));
     }
 
     fn request_preview(&mut self) {
@@ -315,6 +362,7 @@ impl App {
         match self.overlay.take() {
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
+            Some(Overlay::Jobs { sel }) => return self.jobs_key(sel, k),
             None => {}
         }
         if let Some(a) = actions::lookup(k) {
@@ -360,7 +408,19 @@ impl App {
                 let target = self.selected_path().unwrap_or_else(|| self.cwd.clone());
                 self.run_on(a, &target);
             }
-            Cancel => {}
+            Cancel => self.peel(),
+            Select => self.select_toggle(),
+            SelectRange => self.select_range(),
+            SelectDown => self.select_move(true),
+            SelectUp => self.select_move(false),
+            SelectAll => self.select_all(false),
+            InvertSelection => self.select_all(true),
+            Copy => self.clip(false),
+            Cut => self.clip(true),
+            Paste => self.paste(false),
+            PasteInto => self.paste(true),
+            CopyPath => self.copy_path(),
+            Jobs => self.overlay = Some(Overlay::Jobs { sel: 0 }),
             ToggleKeys => {
                 self.state.show_keys = !self.state.show_keys;
                 let _ = self.state.save_to(&self.state_path);
@@ -368,6 +428,38 @@ impl App {
             Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
             Quit => self.quit = true,
         }
+    }
+
+    /// `esc` outside an overlay: clear the selection, else the clipboard. One layer per press.
+    fn peel(&mut self) {
+        if !self.selection.is_empty() {
+            self.selection.clear();
+        } else {
+            self.clipboard = None;
+        }
+    }
+
+    fn jobs_key(&mut self, sel: usize, k: KeyEvent) {
+        let ids: Vec<_> = self.jobs.running().map(|j| j.id).collect();
+        let max = ids.len().saturating_sub(1);
+        let sel = match actions::lookup(k) {
+            Some(Action::Jobs | Action::Cancel | Action::Parent) => return,
+            Some(Action::Quit) => {
+                self.quit = true;
+                return;
+            }
+            Some(Action::Menu) => {
+                if let Some(id) = ids.get(sel.min(max)) {
+                    self.jobs.cancel(*id);
+                    self.message = Some("Cancelling…".into());
+                }
+                return;
+            }
+            Some(Action::Down) => (sel + 1).min(max),
+            Some(Action::Up) => sel.saturating_sub(1),
+            _ => sel,
+        };
+        self.overlay = Some(Overlay::Jobs { sel });
     }
 
     /// An item verb on a path (the highlighted row, the folder itself, or the menu's item).

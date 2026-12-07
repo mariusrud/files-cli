@@ -1,0 +1,118 @@
+//! Copies and moves as background jobs: progress, cancel, temp names and the start-up sweep,
+//! moves across volumes, and cloud placeholders.
+
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use common::*;
+use ratatui::crossterm::event::KeyCode;
+
+/// A scratch tree with an 8 MiB `big.bin` (eight chunks of a copy) and an empty `dest`.
+fn big(r: &std::path::Path) {
+    tree(r, &["dest/"]);
+    std::fs::write(r.join("big.bin"), vec![7u8; 8 << 20]).unwrap();
+}
+
+fn status(h: &mut Harness) -> String {
+    h.screen_sized(300, 24).lines().rev().nth(1).unwrap().to_string()
+}
+
+#[test]
+fn a_copy_shows_progress_and_keys_still_answer() {
+    let mut h = harness(big, "");
+    *h.fakes.chunk_delay.lock().unwrap() = Duration::from_millis(40);
+    // big.bin sorts after dest/: copy it, paste into dest.
+    h.keys([ch('j'), ch('c'), ch('k'), ch('V')]);
+    let t = Instant::now();
+    h.keys_now([ch('j'), ch('k')]);
+    assert!(t.elapsed() < Duration::from_millis(50), "the paste returned at once");
+    h.until("progress", |h| status(h).contains("big.bin") && status(h).contains('%'));
+    assert!(status(&mut h).contains("Copy big.bin to dest"), "{}", status(&mut h));
+    // T lists it.
+    h.keys([ch('T')]);
+    assert!(h.screen().contains("Copy big.bin to dest"), "{}", h.screen());
+    h.keys([key(KeyCode::Esc)]).settle();
+    assert_eq!(std::fs::metadata(h.root.join("dest/big.bin")).unwrap().len(), 8 << 20);
+    assert_eq!(h.names("dest"), ["big.bin"], "no temp name left");
+}
+
+#[test]
+fn a_cancelled_copy_leaves_nothing_under_the_real_name() {
+    let mut h = harness(big, "");
+    *h.fakes.chunk_delay.lock().unwrap() = Duration::from_millis(40);
+    h.keys([ch('j'), ch('c'), ch('k'), ch('V')]);
+    h.until("progress", |h| status(h).contains('%'));
+    // Midway, a temp name holds the partial copy; the real name doesn't exist yet.
+    assert_eq!(h.names("dest").len(), 1);
+    assert!(!h.root.join("dest/big.bin").exists());
+    h.keys([ch('T'), key(KeyCode::Enter)]).settle();
+    assert!(status(&mut h).contains("Cancelled"), "{}", status(&mut h));
+    assert!(h.names("dest").is_empty(), "nothing at all: {:?}", h.names("dest"));
+    assert!(h.root.join("big.bin").exists(), "the source is untouched");
+}
+
+#[test]
+fn a_copy_that_dies_midway_leaves_a_temp_name_the_next_start_sweeps() {
+    let mut h = harness(big, "");
+    // The copy wedges after its first chunk and never hears the cancel: as good as a crash.
+    h.fakes.stall.store(true, Ordering::SeqCst);
+    h.keys([ch('j'), ch('c'), ch('k'), ch('V')]);
+    h.until("a temp file", |h| !h.names("dest").is_empty());
+    h.keys([ch('T'), key(KeyCode::Enter), key(KeyCode::Esc)]);
+    let temp = h.names("dest");
+    assert_eq!(temp.len(), 1);
+    assert!(temp[0].starts_with('.'), "the temp name is hidden: {temp:?}");
+    assert!(!h.root.join("dest/big.bin").exists(), "nothing under the real name");
+    let h = h.restart("");
+    assert!(h.names("dest").is_empty(), "swept on start: {:?}", h.names("dest"));
+    // Let the wedged worker go; it finds its temp gone and gives up.
+    h.fakes.stall.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(h.names("dest").is_empty());
+}
+
+#[test]
+fn a_move_across_volumes_copies_then_trashes_the_source_once_the_copy_is_done() {
+    let mut h = harness(big, "");
+    h.fakes.volumes.lock().unwrap().push(h.root.join("dest"));
+    *h.fakes.chunk_delay.lock().unwrap() = Duration::from_millis(40);
+    h.keys([ch('j'), ch('x'), ch('k'), ch('V')]);
+    h.until("progress", |h| status(h).contains('%'));
+    assert!(h.root.join("big.bin").exists(), "the source stays while the copy runs");
+    assert!(h.host().is_empty(), "nothing trashed yet");
+    h.settle();
+    assert_eq!(std::fs::metadata(h.root.join("dest/big.bin")).unwrap().len(), 8 << 20);
+    assert_eq!(h.host(), vec![format!("trash:{}", h.path("big.bin"))]);
+    assert!(!h.root.join("big.bin").exists());
+}
+
+#[test]
+fn a_cancelled_move_across_volumes_keeps_the_source() {
+    let mut h = harness(big, "");
+    h.fakes.volumes.lock().unwrap().push(h.root.join("dest"));
+    *h.fakes.chunk_delay.lock().unwrap() = Duration::from_millis(40);
+    h.keys([ch('j'), ch('x'), ch('k'), ch('V')]);
+    h.until("progress", |h| status(h).contains('%'));
+    h.keys([ch('T'), key(KeyCode::Enter)]).settle();
+    assert!(h.root.join("big.bin").exists());
+    assert!(h.host().is_empty(), "nothing trashed");
+    assert!(h.names("dest").is_empty());
+}
+
+#[test]
+fn copying_a_placeholder_downloads_it_and_a_move_on_one_volume_does_not() {
+    let mut h = harness(|r| tree(r, &["cloud/a.txt", "cloud/b.txt", "here/"]), "cloud");
+    for n in ["a.txt", "b.txt"] {
+        h.fakes.dataless.lock().unwrap().insert(h.root.join("cloud").join(n));
+    }
+    h.keys([ch('j'), ch('x'), ch('h'), ch('j'), ch('V')]); // b.txt cut, into here
+    h.settle();
+    assert!(h.host().is_empty(), "a move within one volume reads nothing: {:?}", h.host());
+    assert_eq!(h.names("here"), ["b.txt"]);
+    h.keys([ch('k'), ch('l'), ch('c'), ch('h'), ch('j'), ch('V')]); // a.txt copied, into here
+    h.settle();
+    assert_eq!(h.names("here"), ["a.txt", "b.txt"]);
+    assert_eq!(h.host(), vec![format!("download:{}", h.path("cloud/a.txt"))]);
+}

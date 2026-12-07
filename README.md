@@ -15,6 +15,9 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 - `src/fs.rs`: `Fs`, the one seam between the app and the Mac (disk, open, reveal…), and `LocalFs`.
 - `src/actions.rs`: `ACTIONS`, the single table behind key bindings and help. `src/menu.rs`: the Enter menu and
   the key bar (`App::hints`).
+- `src/jobs.rs`: `Jobs`, background copies and moves (and 06's trash), reached only through its channels;
+  `Worker::on_conflict` is where 06's paste-conflict dialog plugs in. `src/selection.rs`: the selection, by path.
+  `src/clipboard.rs`: the app's clipboard, paste and `C`.
 - `src/app.rs` (state, keys, listing off the UI thread), `src/ui.rs` (drawing), `src/tui.rs` (terminal loop).
 - `src/state.rs`: runtime state (`~/.local/state/files/`).
 - `src/main.rs`: the command line (`files [path]`, `--cwd-file` for `fs`).
@@ -22,6 +25,8 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 ## Invariants
 
 - Listing never runs on the UI thread: `App::request`; `tests/tui.rs::a_slow_folder_shows_loading_and_keys_still_move`.
+- Copies and moves never run on the UI thread, and never leave a partial item under its real name: a temp name
+  renamed into place, swept on the next start if a run dies; `tests/jobs.rs`.
 - Tests drive the app with keys on a scratch folder and read the screen; the Mac-only parts of `Fs` are fakes
   that record, so tests never open apps (`tests/common/mod.rs`).
 - Terminal-native: 16 ANSI colours, no painted background, no Nerd Font icons, the real cursor on the

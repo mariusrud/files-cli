@@ -24,6 +24,18 @@ pub enum Action {
     Reveal,
     OpenWith,
     QuickLook,
+    Select,
+    SelectRange,
+    SelectDown,
+    SelectUp,
+    SelectAll,
+    InvertSelection,
+    Copy,
+    Cut,
+    Paste,
+    PasteInto,
+    CopyPath,
+    Jobs,
     ToggleKeys,
     Help,
     Quit,
@@ -43,6 +55,9 @@ const fn ch(c: char) -> Key {
 }
 const fn ctrl(c: char) -> Key {
     Key { code: KeyCode::Char(c), mods: KeyModifiers::CONTROL }
+}
+const fn shift(code: KeyCode) -> Key {
+    Key { code, mods: KeyModifiers::SHIFT }
 }
 
 pub struct ActionDef {
@@ -74,7 +89,19 @@ pub const ACTIONS: &[ActionDef] = &[
     def(Reveal, "Reveal in Finder", "Item", &[ch('O')]),
     def(OpenWith, "Open with…", "Item", &[]),
     def(QuickLook, "Quick Look", "Item", &[]),
-    def(Cancel, "Close", "App", &[plain(KeyCode::Esc)]),
+    def(Select, "Select / unselect, move down; sets the range anchor", "Select", &[ch(' ')]),
+    def(SelectRange, "Select from the anchor to here", "Select", &[shift(KeyCode::Char(' '))]),
+    def(SelectDown, "Select and move down", "Select", &[ch('J'), shift(KeyCode::Down)]),
+    def(SelectUp, "Select and move up", "Select", &[ch('K'), shift(KeyCode::Up)]),
+    def(SelectAll, "Select all", "Select", &[ch('a')]),
+    def(InvertSelection, "Invert the selection", "Select", &[ch('A')]),
+    def(Copy, "Copy", "Copy and move", &[ch('c')]),
+    def(Cut, "Cut", "Copy and move", &[ch('x')]),
+    def(Paste, "Paste here (empty clipboard: move the selection here)", "Copy and move", &[ch('v')]),
+    def(PasteInto, "Paste into the highlighted folder", "Copy and move", &[ch('V')]),
+    def(CopyPath, "Copy path", "Copy and move", &[ch('C')]),
+    def(Jobs, "Jobs: running copies and moves (Enter cancels one)", "Copy and move", &[ch('T')]),
+    def(Cancel, "Close, then clear the selection, then the clipboard", "App", &[plain(KeyCode::Esc)]),
     def(ToggleKeys, "Key bar on / off", "App", &[ch('b')]),
     def(Help, "Help (? or Esc closes it)", "App", &[ch('?')]),
     def(Quit, "Quit", "App", &[ch('q'), ctrl('q'), ctrl('c')]),
@@ -90,6 +117,8 @@ fn normalise(k: KeyEvent) -> Key {
     let mut mods = k.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
     let control = mods.contains(KeyModifiers::CONTROL);
     let code = match k.code {
+        // Shift-space is its own key (the range select); the kitty protocol reports it.
+        KeyCode::Char(' ') => KeyCode::Char(' '),
         KeyCode::Char(c) => {
             mods.remove(KeyModifiers::SHIFT);
             KeyCode::Char(if control { c.to_ascii_lowercase() } else { c })
@@ -105,6 +134,9 @@ pub fn lookup(k: KeyEvent) -> Option<Action> {
 }
 
 pub fn key_label(k: &Key) -> String {
+    if k.mods.contains(KeyModifiers::SHIFT) {
+        return format!("Shift-{}", key_label(&plain(k.code)));
+    }
     match k.code {
         KeyCode::Up => "↑".into(),
         KeyCode::Down => "↓".into(),

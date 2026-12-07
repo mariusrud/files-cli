@@ -66,6 +66,27 @@ pub trait Fs: Send + Sync {
     fn open_with(&self, path: &Path) -> anyhow::Result<()>;
     /// Quick Look's preview panel.
     fn quick_look(&self, path: &Path) -> anyhow::Result<()>;
+
+    // ---- for jobs (`jobs.rs`) and the clipboard ----
+
+    /// What is at `path`, without following a final symlink; `None` when nothing is.
+    fn stat(&self, path: &Path) -> Option<Entry>;
+    /// Which volume `path` is on: a move across volumes is a copy, then a trash.
+    fn volume(&self, path: &Path) -> io::Result<u64>;
+    /// Renames within a volume. Never replaces: an existing `to` fails with `AlreadyExists`.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Copies one file (a symlink as a link) to a new `to`, calling `progress(done, total)` in
+    /// bytes as it goes; `false` stops it with `Interrupted`. A cloud placeholder downloads, as
+    /// Finder's copy does.
+    fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()>;
+    /// Deletes what a job wrote under a temp name. Only ever a job's own temp item: the user's
+    /// items go to the Trash.
+    fn remove_temp(&self, path: &Path) -> io::Result<()>;
+    /// Moves items to the Trash. Today the system call (no Put Back); ticket 06 swaps in Finder.
+    fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()>;
+    /// Puts text on the macOS pasteboard.
+    fn set_pasteboard(&self, text: &str) -> anyhow::Result<()>;
 }
 
 pub struct LocalFs;
@@ -143,6 +164,121 @@ impl Fs for LocalFs {
 
     fn quick_look(&self, path: &Path) -> anyhow::Result<()> {
         spawn(Command::new("qlmanage").arg("-p").arg(path))
+    }
+
+    fn stat(&self, path: &Path) -> Option<Entry> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (kind, link) = if m.file_type().is_symlink() {
+            let kind = match std::fs::metadata(path) {
+                Ok(t) if t.is_dir() => Kind::Dir,
+                Ok(t) if t.is_file() => Kind::File,
+                _ => Kind::Other,
+            };
+            (kind, true)
+        } else if m.is_dir() {
+            (Kind::Dir, false)
+        } else if m.is_file() {
+            (Kind::File, false)
+        } else {
+            (Kind::Other, false)
+        };
+        Some(Entry { name, kind, link })
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::symlink_metadata(path)?.dev())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (f, t) = (c(from)?, c(to)?);
+        // SAFETY: two valid NUL-terminated paths.
+        if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> io::Result<()> {
+        use std::io::{Read, Write};
+        let meta = std::fs::symlink_metadata(from)?;
+        if meta.file_type().is_symlink() {
+            return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        }
+        materialise_on_this_thread();
+        let total = meta.len();
+        let mut r = std::fs::File::open(from)?;
+        let mut w = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut done = 0u64;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])?;
+            done += n as u64;
+            if !progress(done, total) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        w.set_permissions(meta.permissions())?;
+        if let Ok(m) = meta.modified() {
+            w.set_modified(m)?;
+        }
+        Ok(())
+    }
+
+    fn remove_temp(&self, path: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(path)? {
+            m if m.is_dir() => std::fs::remove_dir_all(path),
+            _ => std::fs::remove_file(path),
+        }
+    }
+
+    fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
+        // macOS's `trash` command: the system's trash call, one call for every item.
+        let out = Command::new("/usr/bin/trash").args(paths).stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+
+    fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        child.stdin.take().expect("piped").write_all(text.as_bytes())?;
+        child.wait()?;
+        Ok(())
+    }
+}
+
+/// Lets this thread read cloud placeholders, downloading them, whatever the process-wide
+/// policy says (ticket 04 blocks such reads for browsing). Only copies call it.
+fn materialise_on_this_thread() {
+    const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
+    const IOPOL_SCOPE_THREAD: libc::c_int = 1;
+    const IOPOL_MATERIALIZE_DATALESS_FILES_ON: libc::c_int = 2;
+    unsafe extern "C" {
+        fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+    }
+    // SAFETY: a plain syscall wrapper on constants from <sys/resource.h>.
+    unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_THREAD,
+            IOPOL_MATERIALIZE_DATALESS_FILES_ON,
+        );
     }
 }
 

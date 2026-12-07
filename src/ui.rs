@@ -26,6 +26,7 @@ const DIR: Color = Color::Blue;
 const DIM: Color = Color::DarkGray;
 const LINK: Color = Color::Cyan;
 const WARN: Color = Color::Yellow;
+const SELECTED: Color = Color::Magenta;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -41,6 +42,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cursor = match &app.overlay {
         Some(Overlay::Menu(m)) => draw_menu(f, m, area),
         Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
+        Some(Overlay::Jobs { sel }) => draw_jobs(f, app, *sel, area),
         None => cursor,
     };
     if let Some(p) = cursor {
@@ -118,7 +120,10 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
         .enumerate()
         .skip(off)
         .take(h)
-        .map(|(i, e)| entry_line(e, inner.width as usize, sel == Some(i)))
+        .map(|(i, e)| {
+            let picked = app.selection.contains(&dir.join(&e.name));
+            entry_line(e, inner.width as usize, sel == Some(i), picked)
+        })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
     app.offsets.insert(dir.to_path_buf(), off);
@@ -129,7 +134,8 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
 }
 
 /// A row: folders in the folder colour with a trailing `/`, symlinks marked with `→`.
-fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
+/// A selected row (`picked`) is in the selection colour, bold.
+fn entry_line(e: &Entry, width: usize, selected: bool, picked: bool) -> Line<'static> {
     let mut name = e.name.clone();
     if e.is_dir() {
         name.push('/');
@@ -145,6 +151,9 @@ fn entry_line(e: &Entry, width: usize, selected: bool) -> Line<'static> {
         (_, true) => Style::new().fg(LINK),
         _ => Style::new(),
     };
+    if picked {
+        style = style.fg(SELECTED).add_modifier(Modifier::BOLD);
+    }
     if selected {
         style = style.add_modifier(Modifier::REVERSED);
     }
@@ -170,6 +179,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::from(tilde(&app.cwd)).bold()];
     if let Some(Listing::Ready(v)) = app.listing(&app.cwd) {
         spans.push(Span::from(format!("  {} items", v.len())).fg(DIM));
+    }
+    if !app.selection.is_empty() {
+        spans.push(Span::from(format!("  {} selected", app.selection.len())).fg(SELECTED));
+    }
+    if let Some(c) = app.clipboard_status() {
+        spans.push(Span::from(format!("  {c}")).fg(SELECTED));
+    }
+    let mut jobs = app.jobs.running();
+    if let Some(j) = jobs.next() {
+        let more = jobs.count();
+        let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        let now = if j.progress.is_empty() { "starting" } else { &j.progress };
+        spans.push(Span::from(format!("  {}: {now}{more}", j.label)).fg(LINK));
     }
     if let Some(m) = &app.message {
         spans.push(Span::from(format!("  {m}")));
@@ -220,6 +242,33 @@ fn draw_menu(f: &mut Frame, m: &MenuView, area: Rect) -> Option<Position> {
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
     Some(Position::new(inner.x, inner.y + m.sel as u16))
+}
+
+fn draw_jobs(f: &mut Frame, app: &App, sel: usize, area: Rect) -> Option<Position> {
+    let rows: Vec<String> = app
+        .jobs
+        .running()
+        .map(|j| if j.progress.is_empty() { j.label.clone() } else { format!("{}: {}", j.label, j.progress) })
+        .collect();
+    let empty = rows.is_empty();
+    let rows = if empty { vec!["No jobs running".to_string()] } else { rows };
+    let w = rows.iter().map(|r| r.width() + 4).max().unwrap_or(20).max(36) as u16;
+    let r = popup(area, w, rows.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(" Jobs (Enter cancels, Esc closes) ");
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let sel = sel.min(rows.len() - 1);
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let style = if i == sel && !empty { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            Line::from(Span::styled(format!(" {t:<width$}", width = inner.width.saturating_sub(1) as usize), style))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    (!empty).then(|| Position::new(inner.x, inner.y + sel as u16))
 }
 
 fn draw_help(f: &mut Frame, scroll: usize, area: Rect) -> Option<Position> {

@@ -1,7 +1,10 @@
 pub mod actions;
 pub mod app;
+pub mod clipboard;
 pub mod fs;
+pub mod jobs;
 pub mod menu;
+pub mod selection;
 pub mod state;
 pub mod tui;
 pub mod ui;

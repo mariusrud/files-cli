@@ -24,6 +24,9 @@ pub const ITEM_MENU: &[(Action, &str)] = &[
     (OpenDefault, "Open"),
     (Reveal, "Reveal in Finder"),
     (OpenWith, "Open with…"),
+    (Copy, "Copy"),
+    (Cut, "Cut"),
+    (CopyPath, "Copy path"),
     (QuickLook, "Quick Look"),
 ];
 
@@ -65,6 +68,10 @@ impl App {
         match a {
             // The menu's item is the highlighted row, so going in is `l`.
             Enter => self.run(Enter),
+            // The selection, if there is one; else the menu's item.
+            Copy | Cut | CopyPath if !self.selection.is_empty() => self.run(a),
+            Copy | Cut => self.clip_these(a == Cut, vec![m.target.clone()]),
+            CopyPath => self.copy_paths(vec![m.target.clone()]),
             _ => self.run_on(a, &m.target),
         }
     }
@@ -74,6 +81,7 @@ impl App {
         match &self.overlay {
             Some(Overlay::Menu(_)) => return vec![("enter", "pick"), ("esc", "close")],
             Some(Overlay::Help { .. }) => return vec![("esc", "close")],
+            Some(Overlay::Jobs { .. }) => return vec![("enter", "cancel job"), ("esc", "close")],
             None => {}
         }
         let mut h: Vec<(&str, &str)> = Vec::new();
@@ -81,6 +89,25 @@ impl App {
             h.push(("l", "go in"));
         }
         h.push(("enter", "more"));
+        let on_dir = self.selected().is_some_and(|e| e.is_dir());
+        let picked = !self.selection.is_empty();
+        if self.clipboard.is_some() {
+            h.push(("v", "paste"));
+            if on_dir {
+                h.push(("V", "paste into"));
+            }
+        } else if picked {
+            h.push(("v", "move here"));
+        }
+        if picked {
+            h.extend([("c", "copy"), ("x", "cut")]);
+        }
+        if self.jobs.running().next().is_some() {
+            h.push(("T", "jobs"));
+        }
+        if picked || self.clipboard.is_some() {
+            h.push(("esc", "clear"));
+        }
         if self.can_go_up() {
             h.push(("h", "up"));
         }
