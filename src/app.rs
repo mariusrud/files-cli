@@ -18,6 +18,7 @@ use crate::actions::{self, Action};
 use crate::fs::{Entry, Fs, ListError};
 use crate::listing::{self, Sort};
 use crate::menu::MenuView;
+use crate::settings::{self, Settings};
 use crate::state::{State, tilde};
 
 pub enum Listing {
@@ -28,10 +29,17 @@ pub enum Listing {
 
 pub enum Overlay {
     Menu(MenuView),
+    Settings(SettingsView),
     Help { scroll: usize },
 }
 
 /// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
+/// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
+pub struct SettingsView {
+    pub sel: usize,
+    pub editing: Option<String>,
+}
+
 type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
 /// Entries as read; `true` once `Fs::stat` has filled their size and date.
 type Raw = (bool, Vec<Entry>);
@@ -60,6 +68,8 @@ pub struct App {
     pub quit: bool,
     pub state: State,
     state_path: PathBuf,
+    pub settings: Settings,
+    pub settings_path: PathBuf,
     /// Rows in the current column, set by drawing; half a page is half of it.
     pub rows: usize,
     /// The first row shown per folder, kept by drawing so the view scrolls only at its edges.
@@ -72,9 +82,10 @@ pub struct App {
 impl App {
     /// Opens on `start`: a folder, a file (its folder, with it highlighted), or a missing path's
     /// nearest existing parent.
-    pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf) -> App {
+    pub fn new(fs: Arc<dyn Fs>, start: &Path, state_path: PathBuf, settings_path: PathBuf) -> App {
         let (tx, rx) = channel();
         let state = State::load_from(&state_path);
+        let settings = Settings::load_from(&settings_path);
         let mut app = App {
             fs,
             cwd: PathBuf::from("/"),
@@ -91,6 +102,8 @@ impl App {
             quit: false,
             state,
             state_path,
+            settings,
+            settings_path,
             rows: 20,
             offsets: HashMap::new(),
             tx,
@@ -410,6 +423,7 @@ impl App {
         match self.overlay.take() {
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
             Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
+            Some(Overlay::Settings(v)) => return self.settings_key(v, k),
             None => {}
         }
         if self.filtering {
@@ -418,9 +432,63 @@ impl App {
         match actions::lookup(k) {
             // Esc peels the filter first.
             Some(Action::Cancel) if !self.filter.is_empty() => self.clear_filter(),
+            Some(Action::Favorite) => self.favorite(actions::favorite_of(k).unwrap_or(0)),
             Some(a) => self.run(a),
             None => {}
         }
+    }
+
+    /// `1`–`9`: to that favorite's folder. A missing or unset one does nothing.
+    fn favorite(&mut self, n: usize) {
+        if let Some(dir) = settings::resolve(self.fs.as_ref(), self.settings.favorite(n)) {
+            self.visit(dir);
+        }
+    }
+
+    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels,
+    /// Ctrl-U clears the field), Esc or `,` closes. A change is saved at once.
+    fn settings_key(&mut self, mut v: SettingsView, k: KeyEvent) {
+        if let Some(buf) = &mut v.editing {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Esc => v.editing = None,
+                KeyCode::Enter => {
+                    let value = v.editing.take().unwrap_or_default();
+                    self.settings.set_favorite(v.sel + 1, &value);
+                    self.message = Some(match self.settings.save_to(&self.settings_path) {
+                        Ok(()) => "Saved".into(),
+                        Err(e) => format!("Saving settings: {e:#}"),
+                    });
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char('u') if ctrl => buf.clear(),
+                KeyCode::Char('c' | 'q') if ctrl => {
+                    self.quit = true;
+                    return;
+                }
+                KeyCode::Char(c) if !ctrl => buf.push(c),
+                _ => {}
+            }
+            self.overlay = Some(Overlay::Settings(v));
+            return;
+        }
+        let last = settings::FAVORITES - 1;
+        match actions::lookup(k) {
+            Some(Action::Cancel | Action::Settings | Action::Parent) => return,
+            Some(Action::Quit) => {
+                self.quit = true;
+                return;
+            }
+            Some(Action::Up) => v.sel = v.sel.saturating_sub(1),
+            Some(Action::Down) => v.sel = (v.sel + 1).min(last),
+            Some(Action::Top) => v.sel = 0,
+            Some(Action::Bottom) => v.sel = last,
+            Some(Action::Menu | Action::Enter) => v.editing = Some(self.settings.favorite(v.sel + 1).to_string()),
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Settings(v));
     }
 
     /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
@@ -502,6 +570,8 @@ impl App {
             }
             Cancel => {}
             Action::Filter => self.filtering = true,
+            Action::Favorite => {} // needs its digit: `handle_key`
+            Action::Settings => self.overlay = Some(Overlay::Settings(SettingsView { sel: 0, editing: None })),
             Action::Sort => self.cycle_sort(),
             Action::Hidden => self.toggle_hidden(),
             ToggleKeys => {

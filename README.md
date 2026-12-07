@@ -16,12 +16,17 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 - `src/actions.rs`: `ACTIONS`, the single table behind key bindings and help. `src/menu.rs`: the Enter menu and
   the key bar (`App::hints`).
 - `src/app.rs` (state, keys, listing off the UI thread), `src/ui.rs` (drawing), `src/tui.rs` (terminal loop).
-- `src/state.rs`: runtime state (`~/.local/state/files/`).
+- `src/listing.rs`: what a listing shows: natural order, the sorts `t` cycles and their field, hidden files, the
+  `/` filter's match.
+- `src/state.rs`: runtime state (`~/.local/state/files/`: last folder, sort, hidden, key bar).
+  `src/settings.rs`: the settings page's choices (`~/.config/files/settings.toml`: favorites).
 - `src/main.rs`: the command line (`files [path]`, `--cwd-file` for `fs`).
 
 ## Invariants
 
 - Listing never runs on the UI thread: `App::request`; `tests/tui.rs::a_slow_folder_shows_loading_and_keys_still_move`.
+  Sizes and dates are read only when the sort shows them (`Sort::needs_stat`); a key that changes the sort,
+  hidden files or the filter re-applies them to listings already read (`App::reshow`).
 - Tests drive the app with keys on a scratch folder and read the screen; the Mac-only parts of `Fs` are fakes
   that record, so tests never open apps (`tests/common/mod.rs`).
 - Terminal-native: 16 ANSI colours, no painted background, no Nerd Font icons, the real cursor on the

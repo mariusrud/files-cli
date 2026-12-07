@@ -24,10 +24,12 @@ pub enum Action {
     Reveal,
     OpenWith,
     QuickLook,
+    Favorite,
     Filter,
     Sort,
     Hidden,
     ToggleKeys,
+    Settings,
     Help,
     Quit,
 }
@@ -60,6 +62,14 @@ const fn def(action: Action, name: &'static str, group: &'static str, keys: &'st
     ActionDef { action, name, group, keys }
 }
 
+const FAVORITE_KEYS: &[Key] = &[ch('1'), ch('2'), ch('3'), ch('4'), ch('5'), ch('6'), ch('7'), ch('8'), ch('9')];
+
+/// Which favorite a digit key names, 1–9.
+pub fn favorite_of(k: KeyEvent) -> Option<usize> {
+    let key = normalise(k);
+    FAVORITE_KEYS.iter().position(|f| *f == key).map(|i| i + 1)
+}
+
 use Action::*;
 pub const ACTIONS: &[ActionDef] = &[
     def(Up, "Move up", "Move", &[ch('k'), plain(KeyCode::Up)]),
@@ -77,11 +87,13 @@ pub const ACTIONS: &[ActionDef] = &[
     def(Reveal, "Reveal in Finder", "Item", &[ch('O')]),
     def(OpenWith, "Open with…", "Item", &[]),
     def(QuickLook, "Quick Look", "Item", &[]),
+    def(Favorite, "Favorite 1–9 (set in settings)", "Move", FAVORITE_KEYS),
     def(Filter, "Filter this folder (Enter keeps it, Esc clears it)", "View", &[ch('/')]),
     def(Sort, "Sort: name, date modified, size, kind", "View", &[ch('t')]),
     def(Hidden, "Show / hide hidden files", "View", &[ch('.')]),
     def(Cancel, "Close", "App", &[plain(KeyCode::Esc)]),
     def(ToggleKeys, "Key bar on / off", "App", &[ch('b')]),
+    def(Settings, "Settings (favorites)", "App", &[ch(',')]),
     def(Help, "Help (? or Esc closes it)", "App", &[ch('?')]),
     def(Quit, "Quit", "App", &[ch('q'), ctrl('q'), ctrl('c')]),
 ];

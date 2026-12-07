@@ -123,3 +123,55 @@ fn leaving_the_folder_clears_the_filter() {
     h.keys([ch('h')]);
     assert_eq!(rows(&mut h), ["alpha", "beta", "gamma", "notes.md", "zeta.txt"]);
 }
+
+/// Sets favorite `n` on the settings page, as a person would: `,`, down to its row, Enter, clear
+/// the field, type the path, Enter, close.
+fn set_favorite(h: &mut Harness, n: usize, path: &str) {
+    h.keys([ch(',')]);
+    h.keys(std::iter::repeat_n(ch('j'), n - 1));
+    h.keys([key(KeyCode::Enter), ctrl('u')]).keys(typed(path)).keys([key(KeyCode::Enter)]);
+    h.keys([key(KeyCode::Esc)]);
+}
+
+#[test]
+fn digits_jump_to_favorites_set_in_settings_and_a_missing_one_does_nothing() {
+    let mut h = harness(sample, "alpha/inner");
+    let beta = h.path("beta");
+    let nope = h.path("nope");
+    set_favorite(&mut h, 3, &beta);
+    set_favorite(&mut h, 4, &nope);
+    assert!(h.app.overlay.is_none(), "settings closed");
+
+    h.keys([ch('4')]);
+    assert_eq!(h.at(), "alpha/inner", "a missing favorite does nothing");
+    h.keys([ch('3')]);
+    assert_eq!(h.at(), "beta");
+    h.keys([ch('H')]);
+    assert_eq!(h.at(), "alpha/inner", "a jump is a visit: H comes back");
+
+    // Settings are saved at once and read at start; the page marks the missing one.
+    let mut h = h.restart("");
+    h.keys([ch('3')]);
+    assert_eq!(h.at(), "beta");
+    h.keys([ch(',')]);
+    let s = h.screen();
+    let row = |n: &str| s.lines().find(|l| l.contains(&format!(" {n}  "))).unwrap_or_default().to_string();
+    assert!(row("4").contains("nope") && row("4").contains("missing"), "{s}");
+    assert!(!row("3").contains("missing"), "{s}");
+}
+
+#[test]
+fn the_key_bar_follows_the_filter_and_settings() {
+    let mut h = harness(sample, "");
+    let bar = |h: &Harness| h.app.hints();
+    h.keys([ch('/')]);
+    assert_eq!(bar(&h), [("enter", "keep filter"), ("esc", "clear filter")]);
+    h.keys([ch('a'), key(KeyCode::Enter)]);
+    assert!(bar(&h).contains(&("esc", "clear filter")), "a kept filter: esc clears it");
+    h.keys([key(KeyCode::Esc)]);
+    assert!(!bar(&h).iter().any(|(k, _)| *k == "esc"));
+    h.keys([ch(',')]);
+    assert_eq!(bar(&h), [("enter", "edit"), ("esc", "close")]);
+    h.keys([key(KeyCode::Enter)]);
+    assert_eq!(bar(&h), [("enter", "save"), ("esc", "cancel")]);
+}

@@ -14,10 +14,11 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
-use crate::app::{App, Listing, Overlay};
+use crate::app::{App, Listing, Overlay, SettingsView};
 use crate::fs::{Entry, Kind, ListError};
 use crate::listing;
 use crate::menu::{self, MenuView};
+use crate::settings;
 use crate::state::tilde;
 
 pub const PARENT_MIN_WIDTH: u16 = 100;
@@ -42,6 +43,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cursor = match &app.overlay {
         Some(Overlay::Menu(m)) => draw_menu(f, m, area),
         Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
+        Some(Overlay::Settings(v)) => draw_settings(f, app, v, area),
         None => cursor,
     };
     if let Some(p) = cursor {
@@ -178,6 +180,20 @@ fn truncate(s: &str, w: usize) -> String {
     out
 }
 
+fn truncate_left(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    for c in s.chars().rev() {
+        if tail.iter().collect::<String>().width() + 2 > w {
+            break;
+        }
+        tail.push(c);
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
+}
+
 /// The status line: where you are, the count, the filter and a message. Returns the cursor's
 /// position while the filter is typed.
 fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
@@ -256,4 +272,44 @@ fn draw_help(f: &mut Frame, scroll: usize, area: Rect) -> Option<Position> {
     let text: Vec<Line> = lines.into_iter().skip(scroll).map(Line::from).collect();
     f.render_widget(Paragraph::new(text), inner);
     None
+}
+
+/// The settings page: favorites `1`–`9`, each dimmed and marked when its folder is missing.
+fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Option<Position> {
+    let r = popup(area, 90, settings::FAVORITES as u16 + 5);
+    f.render_widget(Clear, r);
+    let block = Block::default().borders(Borders::ALL).title(format!(" Settings · {} ", tilde(&app.settings_path)));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let mut lines = vec![Line::from(" Favorites").bold()];
+    let mut cursor = None;
+    for n in 1..=settings::FAVORITES {
+        let sel = v.sel + 1 == n;
+        let (mark, value, style) = match (&v.editing, sel) {
+            (Some(buf), true) => ("", buf.as_str(), Style::new()),
+            _ => match app.settings.favorite(n) {
+                "" => ("", "(none)", Style::new().fg(DIM)),
+                fav if settings::resolve(app.fs.as_ref(), fav).is_none() => ("missing  ", fav, Style::new().fg(DIM)),
+                fav => ("", fav, Style::new()),
+            },
+        };
+        // A long path keeps its end, the folder's own name.
+        let room = (inner.width as usize).saturating_sub(5 + mark.width());
+        let text = format!(" {n}  {mark}{}", truncate_left(value, room));
+        if sel {
+            let x = if v.editing.is_some() { text.width() } else { 0 };
+            cursor = Some(Position::new(inner.x + x.min(inner.width as usize) as u16, inner.y + lines.len() as u16));
+        }
+        let style = if sel && v.editing.is_none() { style.add_modifier(Modifier::REVERSED) } else { style };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines.push(Line::from(""));
+    let help = if v.editing.is_some() {
+        " Enter saves · Esc cancels · Ctrl-U clears"
+    } else {
+        " Enter edits · Esc closes · saved at once"
+    };
+    lines.push(Line::from(help).fg(DIM));
+    f.render_widget(Paragraph::new(lines), inner);
+    cursor
 }
