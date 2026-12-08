@@ -26,11 +26,12 @@ pub struct Fakes {
     pub slow: Mutex<HashMap<PathBuf, Duration>>,
     /// Folders macOS privacy blocks.
     pub private: Mutex<HashSet<PathBuf>>,
-    /// Cloud placeholders (online only): their rows and metadata say `dataless`.
+    /// Cloud placeholders (online only), files or folders: their rows and metadata say
+    /// `dataless`, and listing such a folder is a read (`reads`) that fails.
     pub dataless: Mutex<HashSet<PathBuf>>,
     /// Cloud files whose content is here (Remove download applies).
     pub downloaded: Mutex<HashSet<PathBuf>>,
-    /// Every file whose content was read, in order.
+    /// Every file whose content was read, and every dataless folder listed, in order.
     pub reads: Mutex<Vec<PathBuf>>,
     /// Folders whose size takes this long to compute.
     pub slow_size: Mutex<HashMap<PathBuf, Duration>>,
@@ -71,6 +72,12 @@ impl Fs for FakeFs {
         }
         if self.0.private.lock().unwrap().contains(dir) {
             return Err(ListError::Privacy);
+        }
+        // A dataless folder (iCloud's online-only folders): enumerating it is a read, which
+        // `guard_io` fails rather than downloading.
+        if self.0.dataless.lock().unwrap().contains(dir) {
+            self.0.reads.lock().unwrap().push(dir.to_path_buf());
+            return Err(ListError::from_io(&io::Error::from_raw_os_error(libc::EDEADLK)));
         }
         let mut v = LocalFs.list(dir)?;
         let dataless = self.0.dataless.lock().unwrap();

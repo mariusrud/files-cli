@@ -147,6 +147,26 @@ fn a_cloud_placeholder_is_never_read() {
     assert_eq!(*h.fakes.reads.lock().unwrap(), vec![h.root.join("Drive/b.rs")]);
 }
 
+/// Story 21 for folders: an online-only folder is neither listed for the preview nor entered.
+#[test]
+fn a_cloud_only_folder_is_never_listed() {
+    let h = harness(|r| tree(r, &["Drive/Photos/a.jpg", "Drive/doc.txt"]), "");
+    h.fakes.dataless.lock().unwrap().insert(h.root.join("Drive/Photos"));
+    h.fakes.reads.lock().unwrap().clear();
+    // Start on the file beside it, then move onto the folder.
+    let mut h = h.restart("Drive/doc.txt");
+    h.keys([ch('g')]);
+    assert_eq!(h.selected(), "Photos");
+    let s = h.screen();
+    assert!(s.contains("Online only") && !s.contains("a.jpg"), "the preview says so: {s}");
+    h.keys([ch('l')]);
+    assert_eq!(h.at(), "Drive", "l stays put");
+    let s = h.screen();
+    assert!(s.contains("Photos is online only"), "l explains: {s}");
+    let photos = h.root.join("Drive/Photos");
+    assert!(!h.fakes.reads.lock().unwrap().contains(&photos), "the folder was never listed");
+}
+
 #[test]
 fn the_menu_downloads_a_placeholder_and_removes_a_download() {
     let h = harness(|r| tree(r, &["Drive/doc.txt", "Drive/here.txt", "local.txt"]), "");

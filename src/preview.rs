@@ -32,7 +32,8 @@ pub enum Body {
     Text(Vec<Line<'static>>),
     /// Shown as its kind and size, never its bytes.
     Binary,
-    /// Online only: not read, so nothing to show but what metadata says.
+    /// Online only, a file or a folder: not read (nor listed), so nothing to show but what
+    /// metadata says.
     Placeholder,
     Unreadable(String),
 }
@@ -50,8 +51,8 @@ pub fn look(fs: &dyn Fs, path: &Path) -> Look {
         Err(e) => return Look { meta: Err(e.to_string()), body: Body::Unreadable(e.to_string()) },
     };
     let body = match (meta.kind, meta.cloud) {
-        (Kind::Dir, _) => Body::Folder,
         (_, Cloud::Placeholder) => Body::Placeholder,
+        (Kind::Dir, _) => Body::Folder,
         (Kind::Other, _) => Body::Binary,
         (Kind::File, _) => match fs.read_head(path, MAX_BYTES) {
             Ok(bytes) => text_or_binary(path, &bytes),

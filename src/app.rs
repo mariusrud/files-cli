@@ -619,9 +619,11 @@ impl App {
         self.selected().map(|e| self.cwd.join(&e.name))
     }
 
-    /// The folder the preview column lists, when the highlighted row is one.
+    /// The folder the preview column lists, when the highlighted row is one. An online-only
+    /// folder is not: listing it is a read (ADR `2026-12-07_cloud-placeholders-never-read`), so
+    /// its look says it is online only instead.
     pub fn preview_dir(&self) -> Option<PathBuf> {
-        self.selected().filter(|e| e.is_dir()).map(|e| self.cwd.join(&e.name))
+        self.selected().filter(|e| e.is_dir() && !e.dataless).map(|e| self.cwd.join(&e.name))
     }
 
     fn set_cursor(&mut self, i: usize) {
@@ -824,10 +826,15 @@ impl App {
         }
     }
 
-    /// `l`: into the highlighted folder; a symlink is followed to its target folder.
+    /// `l`: into the highlighted folder; a symlink is followed to its target folder. An
+    /// online-only folder is explained, not listed.
     fn enter(&mut self) {
         let Some(e) = self.selected().cloned() else { return };
         if !e.is_dir() {
+            return;
+        }
+        if e.dataless {
+            self.message = Some(format!("{} is online only: Enter › Download fetches it", e.name));
             return;
         }
         let path = self.cwd.join(&e.name);

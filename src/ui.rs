@@ -171,6 +171,7 @@ fn draw_look(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let about = |m: &Result<crate::fs::Meta, String>| match m {
+        Ok(m) if m.kind == Kind::Dir => vec![Line::from(m.kind_name.clone())],
         Ok(m) => vec![Line::from(m.kind_name.clone()), Line::from(size_label(m.size))],
         Err(_) => vec![],
     };
