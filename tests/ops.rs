@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tui_story::ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The status line, on a screen wide enough for the temp folder's long path.
 fn status(h: &mut Harness) -> String {
@@ -24,7 +24,7 @@ fn d_asks_first_and_enter_on_the_default_cancel_trashes_nothing() {
     h.keys([ch('G'), ch('D')]); // zeta.txt
     let s = h.screen();
     assert!(s.contains("Move zeta.txt to the Trash?"), "{s}");
-    assert_eq!(bar(&h), ["enter", "←/→", "esc"], "the dialog's own keys");
+    assert_eq!(bar(&h), ["Enter", "←/→", "Esc"], "the dialog's own keys");
     h.keys([key(KeyCode::Enter)]).settle();
     assert!(trashed(&h).is_empty(), "Cancel is the default");
     assert!(h.root.join("zeta.txt").exists());
@@ -47,17 +47,12 @@ fn d_then_move_to_trash_trashes_the_selection() {
     assert!(!status(&mut h).contains("selected"), "the selection went with them");
 }
 
-/// Types text into a field: each character a key.
-fn typed(s: &str) -> Vec<ratatui::crossterm::event::KeyEvent> {
-    s.chars().map(ch).collect()
-}
-
 #[test]
 fn r_renames_in_place_and_refuses_a_multi_selection() {
     let mut h = harness(sample, "");
     h.keys([ch('G'), ch('r')]); // zeta.txt
     assert!(h.screen().contains("┌ Rename"), "{}", h.screen());
-    assert_eq!(bar(&h), ["enter", "esc"]);
+    assert_eq!(bar(&h), ["Enter", "Esc"]);
     h.keys([ctrl('u')]).keys(typed("omega.txt")).keys([key(KeyCode::Enter)]);
     assert!(h.root.join("omega.txt").exists() && !h.root.join("zeta.txt").exists());
     assert_eq!(h.selected(), "omega.txt", "the cursor stays on it");
@@ -73,15 +68,33 @@ fn r_renames_in_place_and_refuses_a_multi_selection() {
     assert!(!h.screen().contains("┌ Rename"), "no prompt");
 }
 
+/// A pasted name arrives whole, by bracketed paste: its trailing newline is not an Enter, so the
+/// prompt stays open for a look before the rename.
+#[test]
+fn a_pasted_name_with_a_trailing_newline_leaves_rename_open() {
+    use files::app::Overlay;
+    let mut h = harness(sample, "");
+    h.keys([ch('G'), ch('r'), ctrl('u')]); // zeta.txt
+    h.paste("omega.txt\n");
+    match &h.app.overlay {
+        Some(Overlay::Prompt(v)) => assert_eq!(v.prompt.field.as_str(), "omega.txt"),
+        other => panic!("the prompt closed: {}", other.is_some()),
+    }
+    assert!(h.root.join("zeta.txt").exists(), "nothing renamed yet");
+    h.keys([key(KeyCode::Enter)]);
+    assert!(h.root.join("omega.txt").exists() && !h.root.join("zeta.txt").exists());
+}
+
 #[test]
 fn rename_edits_inside_the_name_with_option_and_cmd_arrows() {
     let alt = |c| KeyEvent::new(c, KeyModifiers::ALT);
     let cmd = |c| KeyEvent::new(c, KeyModifiers::SUPER);
     let mut h = harness(|r| tree(r, &["2026-11-27_GigLive_Reel3_v2.mp4"]), "");
     h.keys([ch('r')]);
-    // Option-Left three times lands before "Reel3"; Option-Right after it; fix the 3 to a 4.
-    let l = alt(KeyCode::Left);
-    h.keys([l, l, l, alt(KeyCode::Right), key(KeyCode::Backspace), ch('4')]);
+    // Underscores join a word, as in a Mac field: Option-Left twice lands before
+    // "27_GigLive_Reel3_v2", Option-Right after it; three Lefts back, fix the 3 to a 4.
+    let (l, left) = (alt(KeyCode::Left), key(KeyCode::Left));
+    h.keys([l, l, alt(KeyCode::Right), left, left, left, key(KeyCode::Backspace), ch('4')]);
     // Cmd-Left, then type in front of the date.
     h.keys([cmd(KeyCode::Left), ch('x'), ch('_')]);
     // Cmd-Right, Option-Backspace takes "mp4", then "mov".

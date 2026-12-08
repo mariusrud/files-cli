@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use tui_story::paths;
 
 use crate::listing::Sort;
 
@@ -25,15 +26,11 @@ impl Default for State {
     }
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
-}
-
 impl State {
     pub fn path() -> PathBuf {
         std::env::var_os("FILES_STATE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".local/state/files"))
+            .unwrap_or_else(|| paths::home().join(".local/state/files"))
             .join("state.json")
     }
 
@@ -51,12 +48,7 @@ impl State {
     }
 }
 
-/// `~/x` for a path under home, as the status line and `C` show it.
+/// `~/x` for a path under home, as the status line and `C` show it (`tui_story::paths::tilde`).
 pub fn tilde(p: &Path) -> String {
-    let h = home();
-    match p.strip_prefix(&h) {
-        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => p.display().to_string(),
-    }
+    paths::tilde(p, &paths::home())
 }

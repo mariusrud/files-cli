@@ -5,7 +5,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use tui_story::ratatui::crossterm::event::KeyCode;
 
 #[test]
 fn opens_on_the_path_in_three_columns() {
@@ -294,17 +294,17 @@ fn every_key_bar_hint_presses_its_action() {
         ("edit", Menu),
     ];
     let press = |k: &str| match k {
-        "enter" => key(KeyCode::Enter),
-        "esc" => key(KeyCode::Esc),
+        "Enter" => key(KeyCode::Enter),
+        "Esc" => key(KeyCode::Esc),
         _ => ch(k.chars().next().unwrap()),
     };
     let mut h = harness(sample, "");
     let mut seen = std::collections::HashSet::new();
     let mut check = |h: &Harness| {
-        for (k, w) in h.app.hints() {
-            let (k, w) = (k.to_string(), w.to_string());
+        for hint in h.app.hints() {
+            let (k, w) = (hint.key, hint.what);
             let a = does.iter().find(|(x, _)| *x == w).unwrap_or_else(|| panic!("{k} {w}: unknown word")).1;
-            assert_eq!(files::actions::lookup(press(&k)), Some(a), "the bar's {k} {w}");
+            assert_eq!(files::actions::action_of(press(&k)), Some(a), "the bar's {k} {w}");
             seen.insert(w);
         }
     };
@@ -433,9 +433,7 @@ fn opening_on_a_file_highlights_it_in_its_folder() {
 fn the_terminal_cursor_sits_on_the_highlighted_row() {
     let mut h = harness(sample, "");
     h.keys([ch('j'), ch('j')]);
-    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
-    t.draw(|f| files::ui::draw(f, &mut h.app)).unwrap();
-    let p = t.get_cursor_position().unwrap();
+    let p = h.drawn(120, 24).cursor;
     assert_eq!(p.y, 2);
     assert_eq!(p.x, 24, "the current column starts a fifth of the way across");
 }
@@ -452,31 +450,28 @@ fn the_scratch_folders_parent_and_grandparent_hold_only_it() {
     }
 }
 
-/// The list overlays share their keys: j/k/g/G move within the list (clamped), Esc closes, q quits.
+/// The list overlays share their keys, through the crate's list (whose own tests cover clamping):
+/// j moves, G and g go to the ends, Esc closes, q quits.
 #[test]
 fn list_overlays_move_close_and_quit_alike() {
     use files::app::Overlay;
     let at = |h: &Harness| match &h.app.overlay {
-        Some(Overlay::Menu(m)) => Some((m.sel, m.rows.len() - 1)),
-        Some(Overlay::Settings(v)) => Some((v.sel, files::settings::FAVORITES - 1)),
-        Some(Overlay::Help { scroll }) => Some((*scroll, files::actions::help_lines().len() - 1)),
-        Some(Overlay::Jobs { sel }) => Some((*sel, 0)),
+        Some(Overlay::Menu(m)) => Some(format!("{:?}", m.menu.selected())),
+        Some(Overlay::Settings(v)) => Some(v.sel().to_string()),
+        Some(Overlay::Help(help)) => Some(help.top().to_string()),
+        Some(Overlay::Jobs(l)) => Some(format!("{:?}", l.selected())),
         _ => None,
     };
     for open in [key(KeyCode::Enter), ch(','), ch('?'), ch('T')] {
         let mut h = harness(sample, "");
         h.keys([open]);
-        let (_, last) = at(&h).expect("open");
-        h.keys([ch('k')]);
-        assert_eq!(at(&h), Some((0, last)), "k stops at the top");
-        h.keys([ch('j')]);
-        assert_eq!(at(&h), Some((1.min(last), last)));
-        h.keys([ch('G')]);
-        assert_eq!(at(&h), Some((last, last)), "G to the bottom");
-        h.keys([ch('j')]);
-        assert_eq!(at(&h), Some((last, last)), "j stops at the bottom");
-        h.keys([ch('g')]);
-        assert_eq!(at(&h), Some((0, last)), "g to the top");
+        let first = at(&h).expect("open");
+        if open != ch('T') {
+            h.keys([ch('j')]);
+            assert_ne!(at(&h), Some(first.clone()), "j moves");
+            h.keys([ch('G'), ch('g')]);
+            assert_eq!(at(&h), Some(first), "G then g comes back to the top");
+        }
         h.keys([key(KeyCode::Esc)]);
         assert!(h.app.overlay.is_none() && !h.app.quit, "Esc closes");
         h.keys([open, ch('q')]);

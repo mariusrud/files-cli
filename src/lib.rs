@@ -11,6 +11,5 @@ pub mod preview;
 pub mod selection;
 pub mod settings;
 pub mod state;
-pub mod text;
 pub mod tui;
 pub mod ui;

@@ -6,20 +6,23 @@
 
 use std::path::Path;
 
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use tui_story::ratatui::Frame;
+use tui_story::ratatui::layout::{Constraint, Layout, Position, Rect};
+use tui_story::ratatui::style::{Color, Modifier, Style, Stylize};
+use tui_story::ratatui::text::{Line, Span};
+use tui_story::ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions;
+use tui_story::Theme;
+use tui_story::draw::{frame, popup};
+use tui_story::list::{self, List};
+use tui_story::{dialog, help, keybar, menu};
+
+use crate::actions::ACTIONS;
 use crate::app::{App, Listing, Overlay};
 use crate::find;
 use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::listing;
-use crate::menu::{self, MenuView};
-use crate::ops::{self, ConfirmView, ConflictView, PromptView};
 use crate::preview::{Body, Look, size_label};
 use crate::settings::{self, SettingsView};
 use crate::state::tilde;
@@ -35,26 +38,33 @@ const SELECTED: Color = Color::Magenta;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let bar = u16::from(app.state.show_keys);
+    let theme = Theme::default();
     let [main, status, keys] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bar)]).areas(area);
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(app.keybar.height())])
+            .areas(area);
     app.rows = main.height as usize;
     let cursor = draw_columns(f, app, main);
-    let cursor = draw_status(f, app, status).or(cursor);
-    if bar == 1 {
-        draw_keys(f, app, keys);
+    let cursor = draw_status(f, app, status, &theme).or(cursor);
+    if app.keybar.shown() {
+        keybar::draw(f, keys, &app.hints(), &theme);
     }
-    let cursor = match &app.overlay {
-        Some(Overlay::Menu(m)) => draw_menu(f, m, area),
-        Some(Overlay::Help { scroll }) => draw_help(f, *scroll, area),
-        Some(Overlay::Jobs { sel }) => draw_jobs(f, app, *sel, area),
-        Some(Overlay::Settings(v)) => draw_settings(f, app, v, area),
-        Some(Overlay::Find(v)) => draw_find(f, v, area),
-        Some(Overlay::Confirm(v)) => draw_confirm(f, v, area),
-        Some(Overlay::Prompt(v)) => draw_prompt(f, v, area),
-        Some(Overlay::Conflict(v)) => draw_conflict(f, v, area),
+    // Out of `app` while drawn, so the crate's drawings can scroll it while files' read the rest.
+    let mut overlay = app.overlay.take();
+    let cursor = match &mut overlay {
+        Some(Overlay::Menu(m)) => menu::draw(f, area, &mut m.menu, ACTIONS, &theme),
+        Some(Overlay::Help(h)) => {
+            help::draw(f, area, h, ACTIONS, |_| true, &theme);
+            None
+        }
+        Some(Overlay::Jobs(l)) => draw_jobs(f, app, l, area, &theme),
+        Some(Overlay::Settings(v)) => draw_settings(f, app, v, area, &theme),
+        Some(Overlay::Find(v)) => draw_find(f, v, area, &theme),
+        Some(Overlay::Confirm(v)) => Some(dialog::draw_confirm(f, area, &v.confirm, &theme)),
+        Some(Overlay::Prompt(v)) => Some(dialog::draw_prompt(f, area, &v.prompt, &theme)),
+        Some(Overlay::Conflict(v)) => Some(dialog::draw_choice(f, area, &v.choice, &theme)),
         None => cursor,
     };
+    app.overlay = overlay;
     if let Some(p) = cursor {
         f.set_cursor_position(p);
     }
@@ -121,7 +131,7 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
         }
         let style = if matches!(app.listing(dir), Some(Listing::Failed(_))) { WARN } else { DIM };
         let text: Vec<Line> = lines.into_iter().map(|l| Line::from(l).fg(style)).collect();
-        f.render_widget(Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+        f.render_widget(Paragraph::new(text).wrap(tui_story::ratatui::widgets::Wrap { trim: true }), inner);
         return None;
     }
     let h = inner.height as usize;
@@ -225,7 +235,7 @@ fn draw_info(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
-    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), area);
+    f.render_widget(Paragraph::new(lines).wrap(tui_story::ratatui::widgets::Wrap { trim: false }), area);
 }
 
 /// "53 KB (52,793 bytes)", or "999 bytes".
@@ -314,7 +324,7 @@ fn truncate_left(s: &str, w: usize) -> String {
 
 /// The status line: where you are, the count, the filter and a message. Returns the cursor's
 /// position while the filter is typed.
-fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
+fn draw_status(f: &mut Frame, app: &App, area: Rect, theme: &Theme) -> Option<Position> {
     let mut spans = vec![Span::from(tilde(&app.cwd)).bold()];
     if let Some(Listing::Ready(v)) = app.listing(&app.cwd) {
         spans.push(Span::from(format!("  {} items", v.len())).fg(DIM));
@@ -341,115 +351,49 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
         let now = if j.progress.is_empty() { "starting" } else { &j.progress };
         spans.push(Span::from(format!("  {}: {now}{more}", j.label)).fg(LINK));
     }
-    if let Some(m) = &app.message {
-        spans.push(Span::from(format!("  {m}")));
+    if app.status.text().is_some() {
+        spans.push(Span::from("  "));
+        spans.extend(app.status.line(theme).spans);
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
     cursor
 }
 
-fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
-    let mut spans = Vec::new();
-    for (k, what) in app.hints() {
-        spans.push(Span::from(k).bold());
-        spans.push(Span::from(format!(" {what}   ")).fg(DIM));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn popup(area: Rect, w: u16, h: u16) -> Rect {
-    let w = w.min(area.width);
-    let h = h.min(area.height);
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
-}
-
-fn draw_menu(f: &mut Frame, m: &MenuView, area: Rect) -> Option<Position> {
-    let rows: Vec<(String, String)> = m
-        .rows
-        .iter()
-        .map(|a| {
-            let key = actions::def_of(*a).keys.first().map(actions::key_label).unwrap_or_default();
-            (menu::label(*a).to_string(), key)
-        })
-        .collect();
-    let w = rows.iter().map(|(l, k)| l.width() + k.width() + 6).max().unwrap_or(10).max(m.title.width() + 4) as u16;
-    let r = popup(area, w.max(24), rows.len() as u16 + 2);
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", m.title));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let iw = inner.width as usize;
-    let lines: Vec<Line> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, (l, k))| {
-            let pad = iw.saturating_sub(l.width() + k.width() + 2);
-            let text = format!(" {l}{}{k} ", " ".repeat(pad));
-            let style = if i == m.sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            Line::from(Span::styled(text, style))
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), inner);
-    Some(Position::new(inner.x, inner.y + m.sel as u16))
-}
-
-fn draw_jobs(f: &mut Frame, app: &App, sel: usize, area: Rect) -> Option<Position> {
+/// `T`: the running jobs, the cursor's row in the selected style.
+fn draw_jobs(f: &mut Frame, app: &App, l: &mut List, area: Rect, theme: &Theme) -> Option<Position> {
     let rows: Vec<String> = app
         .jobs
         .running()
         .map(|j| if j.progress.is_empty() { j.label.clone() } else { format!("{}: {}", j.label, j.progress) })
+        .map(|t| format!(" {t}"))
         .collect();
-    let empty = rows.is_empty();
-    let rows = if empty { vec!["No jobs running".to_string()] } else { rows };
-    let w = rows.iter().map(|r| r.width() + 4).max().unwrap_or(20).max(36) as u16;
-    let r = popup(area, w, rows.len() as u16 + 2);
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(" Jobs (Enter cancels, Esc closes) ");
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let sel = sel.min(rows.len() - 1);
-    let lines: Vec<Line> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let style = if i == sel && !empty { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            Line::from(Span::styled(format!(" {t:<width$}", width = inner.width.saturating_sub(1) as usize), style))
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), inner);
-    (!empty).then(|| Position::new(inner.x, inner.y + sel as u16))
-}
-
-fn draw_help(f: &mut Frame, scroll: usize, area: Rect) -> Option<Position> {
-    let lines = actions::help_lines();
-    let r = popup(area, 80, area.height.saturating_sub(2));
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(" Keys (? or Esc closes) ");
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let text: Vec<Line> = lines.into_iter().skip(scroll).map(Line::from).collect();
-    f.render_widget(Paragraph::new(text), inner);
-    None
+    let w = rows.iter().map(|r| r.width() + 3).max().unwrap_or(20).max(36) as u16;
+    let inner = frame(f, popup(area, w, rows.len().max(1) as u16 + 2), "Jobs (Enter cancels, Esc closes)", theme);
+    if rows.is_empty() {
+        f.render_widget(Paragraph::new(" No jobs running"), inner);
+        return None;
+    }
+    l.set_len(rows.len());
+    let top = l.window(inner.height as usize).start;
+    list::draw(f, inner, l, &rows, theme);
+    l.selected().map(|s| Position::new(inner.x, inner.y + (s - top) as u16))
 }
 
 /// The settings page: favorites `1`–`9`, each dimmed and marked when its folder is missing.
-fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Option<Position> {
-    let r = popup(area, 90, settings::FAVORITES as u16 + 5);
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(format!(" Settings · {} ", tilde(&app.settings_path)));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
+fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect, theme: &Theme) -> Option<Position> {
+    let title = format!("Settings · {}", tilde(&app.settings_path));
+    let inner = frame(f, popup(area, 90, settings::FAVORITES as u16 + 5), &title, theme);
     let mut lines = vec![Line::from(" Favorites").bold()];
     let mut cursor = None;
     for n in 1..=settings::FAVORITES {
-        let sel = v.sel + 1 == n;
+        let sel = v.sel() + 1 == n;
         // A long path keeps its end, the folder's own name; one being edited scrolls to its cursor.
         let lead = format!(" {n}  ");
         let room = (inner.width as usize).saturating_sub(lead.width() + 1);
         let (text, style, at) = match (&v.editing, sel) {
             (Some(buf), true) => {
-                let (shown, col) = buf.view(room);
-                (format!("{lead}{shown}"), Style::new(), lead.width() + col)
+                let view = buf.view(room);
+                (format!("{lead}{}", view.text), Style::new(), lead.width() + view.cursor)
             }
             _ => {
                 let (mark, value, style) = match app.settings.favorite(n) {
@@ -466,7 +410,7 @@ fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Opti
         if sel {
             cursor = Some(Position::new(inner.x + at.min(inner.width as usize) as u16, inner.y + lines.len() as u16));
         }
-        let style = if sel && v.editing.is_none() { style.add_modifier(Modifier::REVERSED) } else { style };
+        let style = if sel && v.editing.is_none() { style.patch(theme.selected) } else { style };
         lines.push(Line::from(Span::styled(text, style)));
     }
     lines.push(Line::from(""));
@@ -481,21 +425,19 @@ fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Opti
 }
 
 /// The find: the query on top, then results (or searching, no matches, an error).
-fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> {
-    let r = popup(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4));
-    f.render_widget(Clear, r);
+fn draw_find(f: &mut Frame, v: &mut find::FindView, area: Rect, theme: &Theme) -> Option<Position> {
     let title = match v.mode {
-        find::Mode::Spotlight => " Find by name · Spotlight ".to_string(),
-        find::Mode::Walk => format!(" Find by name · walking {} ", tilde(&v.root)),
-        find::Mode::Contents => format!(" Search contents · {} ", tilde(&v.root)),
+        find::Mode::Spotlight => "Find by name · Spotlight".to_string(),
+        find::Mode::Walk => format!("Find by name · walking {}", tilde(&v.root)),
+        find::Mode::Contents => format!("Search contents · {}", tilde(&v.root)),
     };
-    let block = Block::default().borders(Borders::ALL).title(title);
-    let inner = block.inner(r);
-    f.render_widget(block, r);
+    let r = popup(area, area.width.saturating_sub(8).max(40), area.height.saturating_sub(4));
+    let inner = frame(f, r, &title, theme);
     let iw = inner.width as usize;
-    let (query, col) = v.query.view(iw.saturating_sub(3));
-    let mut lines = vec![Line::from(format!(" > {query}")).bold()];
-    let room = (inner.height as usize).saturating_sub(2);
+    let query = v.query.view(iw.saturating_sub(3));
+    let mut lines = vec![Line::from(format!(" > {}", query.text)).bold()];
+    let rows = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2), ..inner };
+    let mut at = None;
     match &v.results {
         _ if v.searching => lines.push(Line::from(" searching…").fg(DIM)),
         None if v.is_path() => lines.push(Line::from(" Enter goes there").fg(DIM)),
@@ -508,89 +450,22 @@ fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> 
         Some(Ok(found)) => {
             let cut = if found.len() >= find::MAX { format!(" (first {})", find::MAX) } else { String::new() };
             lines.push(Line::from(format!(" {} found{cut}", found.len())).fg(DIM));
-            let off = (v.sel + 1).saturating_sub(room);
-            for (i, x) in found.iter().enumerate().skip(off).take(room) {
-                let text = truncate(&format!(" {}", find::label(x, &v.root)), iw);
-                let style =
-                    if i == v.sel && !v.editing { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-                lines.push(Line::from(Span::styled(
-                    format!("{text}{}", " ".repeat(iw.saturating_sub(text.width()))),
-                    style,
-                )));
+            // A long result keeps its end, the item's own name.
+            let labels: Vec<String> = found
+                .iter()
+                .map(|x| format!(" {}", truncate_left(&find::label(x, &v.root), iw.saturating_sub(1))))
+                .collect();
+            v.list.set_len(labels.len());
+            let window = v.list.window(rows.height as usize);
+            if v.editing {
+                let shown: Vec<Line> = labels[window].iter().map(|l| Line::from(l.clone())).collect();
+                f.render_widget(Paragraph::new(shown), rows);
+            } else {
+                list::draw(f, rows, &mut v.list, &labels, theme);
+                at = v.list.selected().map(|s| Position::new(rows.x, rows.y + (s - window.start) as u16));
             }
         }
     }
     f.render_widget(Paragraph::new(lines), inner);
-    if v.editing {
-        Some(Position::new(inner.x + (3 + col).min(iw) as u16, inner.y))
-    } else {
-        let off = (v.sel + 1).saturating_sub(room);
-        Some(Position::new(inner.x, inner.y + 2 + (v.sel - off) as u16))
-    }
-}
-
-/// A row of buttons, the highlighted one reversed. Returns the line and the highlighted button's
-/// column.
-fn buttons(labels: &[&str], sel: usize) -> (Line<'static>, u16) {
-    let mut spans = vec![Span::from(" ")];
-    let mut x = 1;
-    let mut at = 0;
-    for (i, l) in labels.iter().enumerate() {
-        let text = format!("[ {l} ]");
-        if i == sel {
-            at = x;
-            spans.push(Span::styled(text.clone(), Style::new().add_modifier(Modifier::REVERSED)));
-        } else {
-            spans.push(Span::from(text.clone()));
-        }
-        spans.push(Span::from("  "));
-        x += text.width() + 2;
-    }
-    (Line::from(spans), at as u16)
-}
-
-/// A small dialog: a title, lines of text, then the buttons. The cursor sits on the highlighted
-/// button.
-fn dialog(f: &mut Frame, area: Rect, title: &str, text: Vec<Line<'static>>, labels: &[&str], sel: usize) -> Position {
-    let (row, at) = buttons(labels, sel);
-    let w = text.iter().map(Line::width).chain([row.width(), title.width() + 4]).max().unwrap_or(20) + 4;
-    let r = popup(area, w.max(36) as u16, text.len() as u16 + 4);
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(format!(" {title} "));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let y = inner.y + text.len() as u16 + 1;
-    let mut lines = text;
-    lines.push(Line::from(""));
-    lines.push(row);
-    f.render_widget(Paragraph::new(lines), inner);
-    Position::new(inner.x + at, y)
-}
-
-fn draw_confirm(f: &mut Frame, v: &ConfirmView, area: Rect) -> Option<Position> {
-    let text = vec![Line::from(format!(" {}", v.question())), dim(" Finder's Put Back can restore it.")];
-    Some(dialog(f, area, "Trash", text, &["Cancel", "Move to Trash"], usize::from(v.trash)))
-}
-
-fn draw_conflict(f: &mut Frame, v: &ConflictView, area: Rect) -> Option<Position> {
-    let name = v.q.taken.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let dir = v.q.taken.parent().map(tilde).unwrap_or_default();
-    let mark = if v.to_all { "[x]" } else { "[ ]" };
-    let text = vec![
-        Line::from(format!(" {name} is already in {dir}.")),
-        Line::from(format!(" {mark} Apply to all (a)")).fg(DIM),
-    ];
-    let labels: Vec<&str> = ops::CHOICES.iter().map(|(_, l)| *l).collect();
-    Some(dialog(f, area, "Name taken", text, &labels, v.sel))
-}
-
-fn draw_prompt(f: &mut Frame, v: &PromptView, area: Rect) -> Option<Position> {
-    let r = popup(area, 60, 3);
-    f.render_widget(Clear, r);
-    let block = Block::default().borders(Borders::ALL).title(format!(" {} ", v.title));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let (shown, col) = v.text.view(inner.width.saturating_sub(1) as usize);
-    f.render_widget(Paragraph::new(Line::from(format!(" {shown}"))), inner);
-    Some(Position::new(inner.x + (1 + col).min(inner.width as usize) as u16, inner.y))
+    if v.editing { Some(Position::new(inner.x + (3 + query.cursor).min(iw) as u16, inner.y)) } else { at }
 }

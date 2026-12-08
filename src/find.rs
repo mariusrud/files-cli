@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tui_story::keys::{Exit, exit};
+use tui_story::list::{List, Step};
+use tui_story::paths;
+use tui_story::ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-use crate::actions::{self, Action};
+use crate::actions::{ACTIONS, Action};
 use crate::app::{App, Overlay};
 use crate::fs::Hit;
 use crate::settings;
-use crate::text::Field;
+use tui_story::Field;
 
 /// The most results a search keeps; the rest are cut, and the view says so.
 pub const MAX: usize = 1000;
@@ -44,16 +47,23 @@ pub struct FindView {
     pub editing: bool,
     /// `None` until a search has landed.
     pub results: Option<Result<Vec<Found>, String>>,
-    pub sel: usize,
+    /// The cursor over the results.
+    pub list: List,
     pub searching: bool,
 }
 
 impl FindView {
     pub fn new(mode: Mode, root: PathBuf) -> FindView {
-        FindView { mode, root, query: Field::default(), editing: true, results: None, sel: 0, searching: false }
+        let query = Field::default().for_paths(&paths::home());
+        FindView { mode, root, query, editing: true, results: None, list: List::new(0), searching: false }
     }
 
-    fn found(&self) -> &[Found] {
+    /// The highlighted result's index.
+    pub fn sel(&self) -> usize {
+        self.list.selected().unwrap_or(0)
+    }
+
+    pub fn found(&self) -> &[Found] {
         match &self.results {
             Some(Ok(v)) => v,
             _ => &[],
@@ -72,15 +82,17 @@ impl App {
     }
 
     pub(crate) fn find_key(&mut self, mut v: FindView, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && actions::lookup(k) == Some(Action::Quit) {
-            self.stop_search();
-            self.quit = true;
-            return;
-        }
         if v.editing {
+            match exit(ACTIONS, k, true) {
+                Some(Exit::Quit) => {
+                    self.stop_search();
+                    self.quit = true;
+                    return;
+                }
+                Some(Exit::Close) => return self.stop_search(),
+                None => {}
+            }
             match k.code {
-                KeyCode::Esc => return self.stop_search(),
                 KeyCode::Enter if v.is_path() => return self.go_to_path(v.query.as_str()),
                 KeyCode::Enter if !v.query.as_str().trim().is_empty() => {
                     v.editing = false;
@@ -93,30 +105,30 @@ impl App {
             self.overlay = Some(Overlay::Find(v));
             return;
         }
-        let last = v.found().len().saturating_sub(1);
-        match k.code {
-            KeyCode::Backspace => v.editing = true,
-            KeyCode::Char('f') if !ctrl && v.mode == Mode::Spotlight => {
+        if k.code == KeyCode::Backspace {
+            v.editing = true;
+            self.overlay = Some(Overlay::Find(v));
+            return;
+        }
+        match v.list.key(ACTIONS, k, |_| true) {
+            Step::Close => return self.stop_search(),
+            Step::Quit => {
+                self.stop_search();
+                self.quit = true;
+                return;
+            }
+            Step::Other(Action::Find) if v.mode == Mode::Spotlight => {
                 v.mode = Mode::Walk;
                 self.search(&mut v);
             }
-            _ => match actions::lookup(k) {
-                Some(Action::Cancel) => return self.stop_search(),
-                Some(Action::Up) => v.sel = v.sel.saturating_sub(1),
-                Some(Action::Down) => v.sel = (v.sel + 1).min(last),
-                Some(Action::Top) => v.sel = 0,
-                Some(Action::Bottom) => v.sel = last,
-                Some(Action::HalfDown) => v.sel = (v.sel + self.rows / 2).min(last),
-                Some(Action::HalfUp) => v.sel = v.sel.saturating_sub(self.rows / 2),
-                Some(Action::Menu | Action::Enter) => {
-                    if let Some(f) = v.found().get(v.sel) {
-                        let path = f.path.clone();
-                        self.stop_search();
-                        return self.jump_to(&path);
-                    }
+            Step::Pick(_) | Step::Other(Action::Enter) => {
+                if let Some(f) = v.found().get(v.sel()) {
+                    let path = f.path.clone();
+                    self.stop_search();
+                    return self.jump_to(&path);
                 }
-                _ => {}
-            },
+            }
+            _ => {}
         }
         self.overlay = Some(Overlay::Find(v));
     }
@@ -129,7 +141,7 @@ impl App {
         } else if path.symlink_metadata().is_ok() {
             self.jump_to(&path);
         } else {
-            self.message = Some(format!("No such file or folder: {typed}"));
+            self.status.error(format!("No such file or folder: {typed}"));
         }
     }
 }

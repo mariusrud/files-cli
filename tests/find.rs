@@ -3,11 +3,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
-
-fn typed(s: &str) -> Vec<KeyEvent> {
-    s.chars().map(ch).collect()
-}
+use tui_story::ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 fn enter() -> KeyEvent {
     key(KeyCode::Enter)
@@ -100,7 +96,7 @@ fn the_key_bar_shows_find_and_the_finds_own_keys() {
     let mut h = harness(sample, "");
     assert!(h.bar().contains(&"f find".into()), "{:?}", h.bar());
     h.keys([ch('f')]);
-    assert_eq!(h.bar(), ["enter search", "esc close"]);
+    assert_eq!(h.bar(), ["Enter search", "Esc close"]);
     h.keys(typed("zzz")).keys([enter()]);
     assert!(h.bar().contains(&"f walk this tree".into()), "{:?}", h.bar());
 }

@@ -2,7 +2,7 @@
 //! terminal. The disk is real (the temp dir); the Mac-only parts of `Fs` are fakes that record
 //! what they were asked (`Harness::host`). Tests never open apps or touch the real state or
 //! settings file.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -13,10 +13,8 @@ use std::time::{Duration, Instant};
 
 use files::app::App;
 use files::fs::{Change, Changed, Cloud, Entry, Fs, Hit, ListError, LocalFs, Meta, Watch};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-pub use ratatui::style::Color;
+pub use tui_story::testing::{Color, KeyCode, alt, ch, cmd, ctrl, key, shift, typed};
+use tui_story::testing::{KeyEvent, Scratch, Screen, screen};
 
 #[derive(Default)]
 pub struct Fakes {
@@ -240,7 +238,7 @@ pub struct Harness {
     pub state: PathBuf,
     /// The settings file (beside the state file, in its own temp dir).
     pub settings: PathBuf,
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    _dirs: (Scratch, Scratch),
 }
 
 /// A scratch tree: `make(root)` fills it, then the app opens on `root.join(start)`.
@@ -253,16 +251,15 @@ pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fa
     // The scratch folder sits two private folders deep, so neither its parent column nor, one `h`
     // up, its parent's parent column is the shared temp folder, which can hold 100,000+ entries
     // (`tui.rs::the_scratch_folders_parent_and_grandparent_hold_only_it`). Named, not tempdir()'s
-    // `.tmp…`: a dot name is hidden in its own parent column.
-    let dir = tempfile::tempdir().unwrap();
-    let state_dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("scratch").join("files-test");
-    std::fs::create_dir_all(&root).unwrap();
+    // `.tmp…`: a dot name is hidden in its own parent column. `Scratch` makes both.
+    let dir = Scratch::new("files-test");
+    let state_dir = Scratch::new("files-state");
+    let root = dir.root().to_path_buf();
     make(&root);
     let fakes = Arc::new(Fakes::default());
     fake(&fakes);
-    let state = state_dir.path().join("state.json");
-    let settings = state_dir.path().join("settings.toml");
+    let state = state_dir.root().join("state.json");
+    let settings = state_dir.root().join("settings.toml");
     let app = App::new(Arc::new(FakeFs(fakes.clone())), &root.join(start), state.clone(), settings.clone());
     let mut h = Harness { app, root, fakes, state, settings, _dirs: (dir, state_dir) };
     // The start-up sweep is a job: let it finish.
@@ -331,35 +328,24 @@ impl Harness {
     }
 
     pub fn screen_sized(&mut self, w: u16, h: u16) -> String {
-        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| files::ui::draw(f, &mut self.app)).unwrap();
-        let buf = t.backend().buffer().clone();
-        (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.drawn(w, h).text()
+    }
+
+    /// The app drawn on a `w`×`h` test terminal.
+    pub fn drawn(&mut self, w: u16, h: u16) -> Screen {
+        screen(w, h, |f| files::ui::draw(f, &mut self.app))
     }
 
     /// The foreground colour of the first cell where `needle` starts on screen.
     pub fn fg_of(&mut self, needle: &str) -> Option<Color> {
-        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
-        t.draw(|f| files::ui::draw(f, &mut self.app)).unwrap();
-        let buf = t.backend().buffer().clone();
-        for y in 0..buf.area.height {
-            let row: Vec<String> = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
-            let line = row.concat();
-            if let Some(byte) = line.find(needle) {
-                // Cells are one symbol each; count symbols up to the byte offset.
-                let mut x = 0;
-                let mut acc = 0;
-                while acc < byte {
-                    acc += row[x].len();
-                    x += 1;
-                }
-                return Some(buf[(x as u16, y)].fg);
-            }
-        }
-        None
+        self.drawn(120, 24).fg_of(needle)
+    }
+
+    /// Pastes `text`, as a terminal's bracketed paste delivers it.
+    pub fn paste(&mut self, text: &str) -> &mut Self {
+        self.app.handle_paste(text);
+        self.app.wait();
+        self
     }
 
     /// The highlighted row's name, `-` for none.
@@ -396,31 +382,18 @@ impl Harness {
 
     /// The key bar, each hint as "key word": `l go in`.
     pub fn bar(&self) -> Vec<String> {
-        self.app.hints().iter().map(|(k, w)| format!("{k} {w}")).collect()
+        self.app.hints().iter().map(|h| format!("{} {}", h.key, h.what)).collect()
     }
 
     /// The key bar's keys alone.
     pub fn bar_keys(&self) -> Vec<String> {
-        self.app.hints().into_iter().map(|(k, _)| k).collect()
+        self.app.hints().into_iter().map(|h| h.key).collect()
     }
 
     /// A path in the scratch tree, as the fakes record it.
     pub fn path(&self, rel: &str) -> String {
         self.root.join(rel).display().to_string()
     }
-}
-
-pub fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
-}
-pub fn ch(c: char) -> KeyEvent {
-    key(KeyCode::Char(c))
-}
-pub fn shift(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::SHIFT)
-}
-pub fn ctrl(c: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
 /// Folders and files from paths: a trailing `/` makes a folder.

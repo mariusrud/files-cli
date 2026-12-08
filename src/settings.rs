@@ -5,14 +5,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
+use tui_story::keys::{Exit, Universal, exit};
+use tui_story::list::{List, Step};
+use tui_story::paths;
+use tui_story::ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-use crate::actions::Action;
-use crate::app::{App, ListKey, Overlay};
+use crate::actions::{ACTIONS, Action};
+use crate::app::{App, Overlay};
 use crate::fs::Fs;
-use crate::listing::natural;
-use crate::text::Field;
+use tui_story::Field;
+use tui_story::natural;
 
 /// Favorites `1`–`9`.
 pub const FAVORITES: usize = 9;
@@ -40,15 +43,11 @@ impl Default for Settings {
     }
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
-}
-
 impl Settings {
     pub fn path() -> PathBuf {
         std::env::var_os("FILES_CONFIG_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| home().join(".config/files"))
+            .unwrap_or_else(|| paths::home().join(".config/files"))
             .join("settings.toml")
     }
 
@@ -81,9 +80,9 @@ impl Settings {
 /// A typed path with `~` for home.
 pub fn expand(p: &str) -> PathBuf {
     match p {
-        "~" => home(),
+        "~" => paths::home(),
         f => match f.strip_prefix("~/") {
-            Some(rest) => home().join(rest),
+            Some(rest) => paths::home().join(rest),
             None => PathBuf::from(f),
         },
     }
@@ -115,43 +114,65 @@ pub fn resolve(fs: &dyn Fs, favorite: &str) -> Option<PathBuf> {
     fs.is_dir(&path).then_some(path)
 }
 
-/// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
+/// The settings page: the highlighted favorite (a `tui-story` list over `FAVORITES` rows) and the
+/// path being typed into it.
 pub struct SettingsView {
-    pub sel: usize,
+    pub list: List,
     pub editing: Option<Field>,
 }
 
+impl SettingsView {
+    pub fn new() -> SettingsView {
+        SettingsView { list: List::new(FAVORITES).closing(&[Universal::Settings, Universal::Parent]), editing: None }
+    }
+
+    /// The highlighted favorite's index, 0 for `1`.
+    pub fn sel(&self) -> usize {
+        self.list.selected().unwrap_or(0)
+    }
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        SettingsView::new()
+    }
+}
+
 impl App {
-    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels,
-    /// Ctrl-U clears the field), Esc or `,` closes. A change is saved at once.
+    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels; a
+    /// pasted path is read as any form of path), Esc or `,` closes. A change is saved at once.
     pub(crate) fn settings_key(&mut self, mut v: SettingsView, k: KeyEvent) {
-        if let Some(buf) = &mut v.editing {
-            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-            match k.code {
-                KeyCode::Esc => v.editing = None,
-                KeyCode::Enter => {
-                    let value = v.editing.take().unwrap_or_default();
-                    self.settings.set_favorite(v.sel + 1, value.as_str());
-                    self.message = Some(match self.settings.save_to(&self.settings_path) {
-                        Ok(()) => "Saved".into(),
-                        Err(e) => format!("Saving settings: {e:#}"),
-                    });
-                }
-                KeyCode::Char('c' | 'q') if ctrl => {
+        if let Some(field) = &mut v.editing {
+            match exit(ACTIONS, k, true) {
+                Some(Exit::Quit) => {
                     self.quit = true;
                     return;
                 }
-                _ => {
-                    buf.key(k);
+                Some(Exit::Close) => v.editing = None,
+                None if k.code == KeyCode::Enter => {
+                    let value = v.editing.take().unwrap_or_default();
+                    self.settings.set_favorite(v.sel() + 1, value.as_str());
+                    match self.settings.save_to(&self.settings_path) {
+                        Ok(()) => self.status.info("Saved"),
+                        Err(e) => self.status.error(format!("Saving settings: {e:#}")),
+                    }
+                }
+                None => {
+                    field.key(k);
                 }
             }
             self.overlay = Some(Overlay::Settings(v));
             return;
         }
-        match self.list_key(k, &mut v.sel, FAVORITES - 1, &[Action::Settings, Action::Parent]) {
-            ListKey::Closed => return,
-            ListKey::Other(Action::Menu | Action::Enter) => {
-                v.editing = Some(Field::new(self.settings.favorite(v.sel + 1)))
+        match v.list.key(ACTIONS, k, |_| true) {
+            Step::Close => return,
+            Step::Quit => {
+                self.quit = true;
+                return;
+            }
+            Step::Pick(_) | Step::Other(Action::Enter) => {
+                let home = paths::home();
+                v.editing = Some(Field::new(self.settings.favorite(v.sel() + 1)).for_paths(&home));
             }
             _ => {}
         }

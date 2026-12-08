@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use tui_story::ratatui::crossterm::event::KeyCode;
 
 /// A scratch tree with an 8 MiB `big.bin` (eight chunks of a copy) and an empty `dest`.
 fn big(r: &std::path::Path) {

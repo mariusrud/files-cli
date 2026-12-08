@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use tui_story::ratatui::crossterm::event::KeyCode;
 
 fn code(root: &std::path::Path) {
     std::fs::write(root.join("main.rs"), "fn main() {\n    let answer = 42;\n}\n").unwrap();
@@ -207,7 +207,7 @@ fn the_menu_downloads_a_placeholder_and_removes_a_download() {
 #[test]
 fn the_key_bar_offers_i_where_there_is_an_item() {
     let mut h = harness(|r| tree(r, &["empty/", "a.txt"]), "a.txt");
-    let bar = |h: &Harness| h.app.hints().iter().map(|(k, w)| format!("{k} {w}")).collect::<Vec<_>>();
+    let bar = |h: &Harness| h.app.hints().iter().map(|x| format!("{} {}", x.key, x.what)).collect::<Vec<_>>();
     assert!(bar(&h).contains(&"i info".to_string()), "{:?}", bar(&h));
     h.keys([ch('i')]);
     assert!(bar(&h).contains(&"i preview".to_string()), "{:?}", bar(&h));
