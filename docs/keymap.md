@@ -1,7 +1,6 @@
 # Keymap
 
-`files` follows the shared keymap contract, ADR `2026-12-04_terminal-keymap-contract`
-(`the author's ADR folder`): principles, universal keys, and the letters reserved for apps. The keys themselves live in
+`files` follows the shared keymap contract, which tui-story's contract test enforces (`tui_story::contract`): principles, universal keys, and the letters reserved for apps. The keys themselves live in
 `src/actions.rs` (`ACTIONS`); the Enter menu (`ITEM_MENU`) and the key bar (`App::hints`) are in `src/menu.rs`.
 This file holds only `files`'s own choices.
 

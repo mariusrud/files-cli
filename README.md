@@ -1,19 +1,13 @@
 # files
 
 A Finder for the terminal: a three-column browser of the local Mac disk, keyed by the shared keymap contract.
-Settled design: `.scratch/files-cli/spec.md`; tickets alongside it in `issues/`. Why Rust:
-`docs/adr/2026-12-07_rust-ratatui.md`.
 
 ```bash
-cargo build --release && install -m 755 target/release/files ~/.local/bin/files
+cargo install --git https://github.com/mariusrud/files-cli
 ```
 
-On another Mac (macOS only; needs Rust, ripgrep for find, and read access to the private `files-cli` and
-`tui-story` repos):
-
-```bash
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/mariusrud/files-cli
-```
+macOS only; needs Rust, and ripgrep for find. From a checkout:
+`cargo build --release && install -m 755 target/release/files ~/.local/bin/files`.
 
 `fs` (zsh, `shell/fs.zsh`, sourced from `~/.zshrc`) runs `files` and leaves the shell in the last folder visited.
 
@@ -49,10 +43,10 @@ CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/mariusr
 - Tests drive the app with keys on a scratch folder and read the screen; the Mac-only parts of `Fs` are fakes
   that record, so tests never open apps (`tests/common/mod.rs`).
 - Nothing is deleted permanently: the user's items go to the Trash, with Put Back
-  (`docs/adr/2026-12-07_trash-through-the-system-call.md`; `tests/smoke.rs`). A Replace trashes the old item only
+  (`tests/smoke.rs`). A Replace trashes the old item only
   once the new one is complete (`tests/jobs.rs::a_replace_trashes_the_old_item_only_once_the_new_one_is_complete`).
 - Cloud placeholders are never read, nor online-only folders listed:
-  `docs/adr/2026-12-07_cloud-placeholders-never-read.md`; `tests/preview.rs::a_cloud_placeholder_is_never_read`,
+  `tests/preview.rs::a_cloud_placeholder_is_never_read`,
   `::a_cloud_only_folder_is_never_listed`. Content search refuses to run without the I/O guard
   (`find::rg`; `tests/grep_guard.rs`).
 - Terminal-native: 16 ANSI colours, no painted background, no Nerd Font icons, the real cursor on the
