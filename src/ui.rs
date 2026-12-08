@@ -14,14 +14,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
-use crate::app::{App, Listing, Overlay, SettingsView};
+use crate::app::{App, Listing, Overlay};
 use crate::find;
 use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::listing;
 use crate::menu::{self, MenuView};
 use crate::ops::{self, ConfirmView, ConflictView, PromptView};
 use crate::preview::{Body, Look, size_label};
-use crate::settings;
+use crate::settings::{self, SettingsView};
 use crate::state::tilde;
 
 pub const PARENT_MIN_WIDTH: u16 = 100;
@@ -103,6 +103,7 @@ pub fn notice(listing: Option<&Listing>) -> Option<Vec<String>> {
         ],
         Some(Listing::Failed(ListError::Denied)) => vec!["Permission denied: you can't read this folder.".into()],
         Some(Listing::Failed(ListError::Gone)) => vec!["This folder is gone.".into()],
+        Some(Listing::Failed(ListError::OnlineOnly)) => vec!["☁ This folder is online only, not downloaded.".into()],
         Some(Listing::Failed(ListError::Other(e))) => vec![e.clone()],
         Some(Listing::Ready(v)) if v.is_empty() => vec!["empty".into()],
         Some(Listing::Ready(_)) => return None,
@@ -171,6 +172,7 @@ fn draw_look(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let about = |m: &Result<crate::fs::Meta, String>| match m {
+        Ok(m) if m.kind == Kind::Dir => vec![Line::from(m.kind_name.clone())],
         Ok(m) => vec![Line::from(m.kind_name.clone()), Line::from(size_label(m.size))],
         Err(_) => vec![],
     };

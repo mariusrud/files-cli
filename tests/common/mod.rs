@@ -26,11 +26,12 @@ pub struct Fakes {
     pub slow: Mutex<HashMap<PathBuf, Duration>>,
     /// Folders macOS privacy blocks.
     pub private: Mutex<HashSet<PathBuf>>,
-    /// Cloud placeholders (online only): their rows and metadata say `dataless`.
+    /// Cloud placeholders (online only), files or folders: their rows and metadata say
+    /// `dataless`, and listing such a folder is a read (`reads`) that fails.
     pub dataless: Mutex<HashSet<PathBuf>>,
     /// Cloud files whose content is here (Remove download applies).
     pub downloaded: Mutex<HashSet<PathBuf>>,
-    /// Every file whose content was read, in order.
+    /// Every file whose content was read, and every dataless folder listed, in order.
     pub reads: Mutex<Vec<PathBuf>>,
     /// Folders whose size takes this long to compute.
     pub slow_size: Mutex<HashMap<PathBuf, Duration>>,
@@ -71,6 +72,12 @@ impl Fs for FakeFs {
         }
         if self.0.private.lock().unwrap().contains(dir) {
             return Err(ListError::Privacy);
+        }
+        // A dataless folder (iCloud's online-only folders): enumerating it is a read, which
+        // `guard_io` fails rather than downloading.
+        if self.0.dataless.lock().unwrap().contains(dir) {
+            self.0.reads.lock().unwrap().push(dir.to_path_buf());
+            return Err(ListError::from_io(&io::Error::from_raw_os_error(libc::EDEADLK)));
         }
         let mut v = LocalFs.list(dir)?;
         let dataless = self.0.dataless.lock().unwrap();
@@ -243,13 +250,14 @@ pub fn harness(make: impl FnOnce(&Path), start: &str) -> Harness {
 
 /// `harness`, with the fakes set up (slow or private folders) before the app's first listing.
 pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fakes)) -> Harness {
-    // The scratch folder sits alone in a private folder: its parent column is listed first thing,
-    // and the shared temp folder can hold 100,000+ entries (`tui.rs::the_scratch_folders_parent_holds_only_it`).
-    // Named, not tempdir()'s `.tmp…`: a dot name is hidden in its own parent column.
+    // The scratch folder sits two private folders deep, so neither its parent column nor, one `h`
+    // up, its parent's parent column is the shared temp folder, which can hold 100,000+ entries
+    // (`tui.rs::the_scratch_folders_parent_and_grandparent_hold_only_it`). Named, not tempdir()'s
+    // `.tmp…`: a dot name is hidden in its own parent column.
     let dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("files-test");
-    std::fs::create_dir(&root).unwrap();
+    let root = dir.path().canonicalize().unwrap().join("scratch").join("files-test");
+    std::fs::create_dir_all(&root).unwrap();
     make(&root);
     let fakes = Arc::new(Fakes::default());
     fake(&fakes);
@@ -384,6 +392,16 @@ impl Harness {
     /// The folders the app last pointed the manual watch at.
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
         self.fakes.watch_dirs.lock().unwrap().clone()
+    }
+
+    /// The key bar, each hint as "key word": `l go in`.
+    pub fn bar(&self) -> Vec<String> {
+        self.app.hints().iter().map(|(k, w)| format!("{k} {w}")).collect()
+    }
+
+    /// The key bar's keys alone.
+    pub fn bar_keys(&self) -> Vec<String> {
+        self.app.hints().into_iter().map(|(k, _)| k).collect()
     }
 
     /// A path in the scratch tree, as the fakes record it.

@@ -1,12 +1,15 @@
-//! Settings: the choices made on the settings page (`,`), kept in `~/.config/files/settings.toml`
-//! (`FILES_CONFIG_DIR` overrides) and saved the moment they change. Runtime state (the sort,
+//! Settings: the choices made on the settings page (`,`), kept where `Settings::path` says and
+//! saved the moment they change. Runtime state (the sort,
 //! hidden files, the key bar) lives apart, in `state.rs`. Today the page holds the favorites.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::Action;
+use crate::app::{App, ListKey, Overlay};
 use crate::fs::Fs;
 use crate::listing::natural;
 
@@ -109,6 +112,53 @@ pub fn resolve(fs: &dyn Fs, favorite: &str) -> Option<PathBuf> {
         }
     };
     fs.is_dir(&path).then_some(path)
+}
+
+/// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
+pub struct SettingsView {
+    pub sel: usize,
+    pub editing: Option<String>,
+}
+
+impl App {
+    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels,
+    /// Ctrl-U clears the field), Esc or `,` closes. A change is saved at once.
+    pub(crate) fn settings_key(&mut self, mut v: SettingsView, k: KeyEvent) {
+        if let Some(buf) = &mut v.editing {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Esc => v.editing = None,
+                KeyCode::Enter => {
+                    let value = v.editing.take().unwrap_or_default();
+                    self.settings.set_favorite(v.sel + 1, &value);
+                    self.message = Some(match self.settings.save_to(&self.settings_path) {
+                        Ok(()) => "Saved".into(),
+                        Err(e) => format!("Saving settings: {e:#}"),
+                    });
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char('u') if ctrl => buf.clear(),
+                KeyCode::Char('c' | 'q') if ctrl => {
+                    self.quit = true;
+                    return;
+                }
+                KeyCode::Char(c) if !ctrl => buf.push(c),
+                _ => {}
+            }
+            self.overlay = Some(Overlay::Settings(v));
+            return;
+        }
+        match self.list_key(k, &mut v.sel, FAVORITES - 1, &[Action::Settings, Action::Parent]) {
+            ListKey::Closed => return,
+            ListKey::Other(Action::Menu | Action::Enter) => {
+                v.editing = Some(self.settings.favorite(v.sel + 1).to_string())
+            }
+            _ => {}
+        }
+        self.overlay = Some(Overlay::Settings(v));
+    }
 }
 
 #[cfg(test)]

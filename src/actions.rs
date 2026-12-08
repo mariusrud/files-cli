@@ -82,10 +82,19 @@ pub struct ActionDef {
     pub group: &'static str,
     /// Empty for an action reached only from the Enter menu.
     pub keys: &'static [Key],
+    /// Its row's label in the Enter menu (`menu::ITEM_MENU`), when shorter than `name`.
+    pub label: &'static str,
 }
 
 const fn def(action: Action, name: &'static str, group: &'static str, keys: &'static [Key]) -> ActionDef {
-    ActionDef { action, name, group, keys }
+    ActionDef { action, name, group, keys, label: "" }
+}
+
+impl ActionDef {
+    /// The action's row in the Enter menu reads `label`, not `name`.
+    const fn menu(self, label: &'static str) -> ActionDef {
+        ActionDef { label, ..self }
+    }
 }
 
 const FAVORITE_KEYS: &[Key] = &[ch('1'), ch('2'), ch('3'), ch('4'), ch('5'), ch('6'), ch('7'), ch('8'), ch('9')];
@@ -101,7 +110,7 @@ pub const ACTIONS: &[ActionDef] = &[
     def(Up, "Move up", "Move", &[ch('k'), plain(KeyCode::Up)]),
     def(Down, "Move down", "Move", &[ch('j'), plain(KeyCode::Down)]),
     def(Parent, "Up to the parent folder", "Move", &[ch('h'), plain(KeyCode::Left), plain(KeyCode::Backspace)]),
-    def(Enter, "Into the folder (follows a symlink)", "Move", &[ch('l'), plain(KeyCode::Right)]),
+    def(Enter, "Into the folder (follows a symlink)", "Move", &[ch('l'), plain(KeyCode::Right)]).menu("Go in"),
     def(Top, "Top", "Move", &[ch('g'), plain(KeyCode::Home)]),
     def(Bottom, "Bottom", "Move", &[ch('G'), plain(KeyCode::End)]),
     def(HalfDown, "Half a page down", "Move", &[ctrl('d'), plain(KeyCode::PageDown)]),
@@ -109,7 +118,7 @@ pub const ACTIONS: &[ActionDef] = &[
     def(HistoryBack, "Back to the previous folder", "Move", &[ch('H')]),
     def(HistoryForward, "Forward again", "Move", &[ch('L')]),
     def(Menu, "Menu: the item's actions (on an empty folder, the folder's)", "Item", &[plain(KeyCode::Enter)]),
-    def(OpenDefault, "Open with the default app", "Item", &[ch('o')]),
+    def(OpenDefault, "Open with the default app", "Item", &[ch('o')]).menu("Open"),
     def(Reveal, "Reveal in Finder", "Item", &[ch('O')]),
     def(OpenWith, "Open with…", "Item", &[]),
     def(QuickLook, "Quick Look", "Item", &[]),
@@ -124,15 +133,15 @@ pub const ACTIONS: &[ActionDef] = &[
     def(Paste, "Paste here (empty clipboard: move the selection here)", "Copy and move", &[ch('v')]),
     def(PasteInto, "Paste into the highlighted folder", "Copy and move", &[ch('V')]),
     def(CopyPath, "Copy path", "Copy and move", &[ch('C')]),
-    def(Rename, "Rename (one item)", "Item", &[ch('r')]),
-    def(NewFolder, "New folder, then name it", "Item", &[ch('n')]),
-    def(NewFile, "New file, then name it", "Item", &[]),
-    def(Trash, "Move to the Trash (asks first; Cancel is the default)", "Item", &[ch('D')]),
-    def(Edit, "Edit in $EDITOR (one file)", "Item", &[ch('e')]),
+    def(Rename, "Rename (one item)", "Item", &[ch('r')]).menu("Rename"),
+    def(NewFolder, "New folder, then name it", "Item", &[ch('n')]).menu("New folder"),
+    def(NewFile, "New file, then name it", "Item", &[]).menu("New file"),
+    def(Trash, "Move to the Trash (asks first; Cancel is the default)", "Item", &[ch('D')]).menu("Move to Trash"),
+    def(Edit, "Edit in $EDITOR (one file)", "Item", &[ch('e')]).menu("Edit"),
     def(Jobs, "Jobs: running copies and moves (Enter cancels one)", "Copy and move", &[ch('T')]),
     def(Info, "Info in the preview column, and back", "Item", &[ch('i')]),
-    def(Download, "Download (a cloud placeholder)", "Item", &[]),
-    def(RemoveDownload, "Remove download (keep it online only)", "Item", &[]),
+    def(Download, "Download (a cloud placeholder)", "Item", &[]).menu("Download"),
+    def(RemoveDownload, "Remove download (keep it online only)", "Item", &[]).menu("Remove download"),
     def(Favorite, "Favorite 1–9 (set in settings)", "Move", FAVORITE_KEYS),
     def(Filter, "Filter this folder (Enter keeps it, Esc clears it)", "View", &[ch('/')]),
     def(
@@ -199,6 +208,12 @@ pub fn key_label(k: &Key) -> String {
         KeyCode::Char(c) => c.to_string(),
         other => format!("{other:?}"),
     }
+}
+
+/// An action's first key as the key bar shows it: `l`, `D`, `enter`, `esc`.
+pub fn bar_key(a: Action) -> String {
+    let label = def_of(a).keys.first().map(key_label).unwrap_or_default();
+    if label.chars().count() > 1 { label.to_lowercase() } else { label }
 }
 
 /// An action's keys as help shows them, else "Enter menu" for a menu-only action.

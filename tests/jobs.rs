@@ -89,6 +89,32 @@ fn a_move_across_volumes_copies_then_trashes_the_source_once_the_copy_is_done() 
 }
 
 #[test]
+fn a_replace_trashes_the_old_item_only_once_the_new_one_is_complete() {
+    let mut h = harness(big, "");
+    std::fs::write(h.root.join("dest/big.bin"), "old").unwrap();
+    *h.fakes.chunk_delay.lock().unwrap() = Duration::from_millis(40);
+    h.keys([ch('j'), ch('c'), ch('k'), ch('V')]);
+    h.until("the dialog", |h| h.screen().contains("big.bin is already in"));
+    h.keys([key(KeyCode::Right), key(KeyCode::Enter)]); // Replace
+    h.until("progress", |h| status(h).contains('%'));
+    assert_eq!(std::fs::read_to_string(h.root.join("dest/big.bin")).unwrap(), "old", "kept while copying");
+    assert!(h.host().is_empty(), "nothing trashed yet");
+    h.settle();
+    assert_eq!(h.host(), vec![format!("trash:{}", h.path("dest/big.bin"))]);
+    assert_eq!(std::fs::metadata(h.root.join("dest/big.bin")).unwrap().len(), 8 << 20);
+    // Cancelled midway, the old item stays.
+    std::fs::write(h.root.join("dest/big.bin"), "old").unwrap();
+    h.fakes.host.lock().unwrap().clear();
+    h.keys([ch('V')]);
+    h.until("the dialog", |h| h.screen().contains("big.bin is already in"));
+    h.keys([key(KeyCode::Right), key(KeyCode::Enter)]);
+    h.until("progress", |h| status(h).contains('%'));
+    h.keys([ch('T'), key(KeyCode::Enter)]).settle();
+    assert_eq!(std::fs::read_to_string(h.root.join("dest/big.bin")).unwrap(), "old", "the old item stays");
+    assert!(h.host().is_empty(), "nothing trashed");
+}
+
+#[test]
 fn a_cancelled_move_across_volumes_keeps_the_source() {
     let mut h = harness(big, "");
     h.fakes.volumes.lock().unwrap().push(h.root.join("dest"));

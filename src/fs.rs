@@ -47,6 +47,9 @@ pub enum ListError {
     Denied,
     /// The folder no longer exists.
     Gone,
+    /// An online-only folder: enumerating it would download it, which `guard_io` refuses
+    /// (EDEADLK). The flag check should have kept it from being listed at all.
+    OnlineOnly,
     Other(String),
 }
 
@@ -56,6 +59,7 @@ impl ListError {
             Some(libc::EPERM) => ListError::Privacy,
             Some(libc::EACCES) => ListError::Denied,
             Some(libc::ENOENT) | Some(libc::ENOTDIR) => ListError::Gone,
+            Some(libc::EDEADLK) => ListError::OnlineOnly,
             _ => ListError::Other(e.to_string()),
         }
     }
