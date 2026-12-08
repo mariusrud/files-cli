@@ -103,6 +103,7 @@ pub fn notice(listing: Option<&Listing>) -> Option<Vec<String>> {
         ],
         Some(Listing::Failed(ListError::Denied)) => vec!["Permission denied: you can't read this folder.".into()],
         Some(Listing::Failed(ListError::Gone)) => vec!["This folder is gone.".into()],
+        Some(Listing::Failed(ListError::OnlineOnly)) => vec!["☁ This folder is online only, not downloaded.".into()],
         Some(Listing::Failed(ListError::Other(e))) => vec![e.clone()],
         Some(Listing::Ready(v)) if v.is_empty() => vec!["empty".into()],
         Some(Listing::Ready(_)) => return None,

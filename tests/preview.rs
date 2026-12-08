@@ -167,6 +167,17 @@ fn a_cloud_only_folder_is_never_listed() {
     assert!(!h.fakes.reads.lock().unwrap().contains(&photos), "the folder was never listed");
 }
 
+/// Story 13 for the backstop: a listing that still meets the I/O guard (`EDEADLK`) says the folder
+/// is online only, not the system's words.
+#[test]
+fn a_listing_the_guard_stops_says_online_only() {
+    let h = harness(|r| tree(r, &["Drive/Photos/a.jpg"]), "");
+    h.fakes.dataless.lock().unwrap().insert(h.root.join("Drive/Photos"));
+    let mut h = h.restart("Drive/Photos");
+    let s = h.screen();
+    assert!(s.contains("online only") && !s.contains("os error"), "{s}");
+}
+
 #[test]
 fn the_menu_downloads_a_placeholder_and_removes_a_download() {
     let h = harness(|r| tree(r, &["Drive/doc.txt", "Drive/here.txt", "local.txt"]), "");
