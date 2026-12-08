@@ -10,8 +10,8 @@ fn status(h: &mut Harness) -> String {
     h.screen_sized(300, 24).lines().rev().nth(1).unwrap().to_string()
 }
 
-fn bar(h: &Harness) -> Vec<&'static str> {
-    h.app.hints().iter().map(|(k, _)| *k).collect()
+fn bar(h: &Harness) -> Vec<String> {
+    h.bar_keys()
 }
 
 fn trashed(h: &Harness) -> Vec<String> {

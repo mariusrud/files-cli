@@ -163,15 +163,15 @@ fn digits_jump_to_favorites_set_in_settings_and_a_missing_one_does_nothing() {
 #[test]
 fn the_key_bar_follows_the_filter_and_settings() {
     let mut h = harness(sample, "");
-    let bar = |h: &Harness| h.app.hints();
+    let bar = |h: &Harness| h.bar();
     h.keys([ch('/')]);
-    assert_eq!(bar(&h), [("enter", "keep filter"), ("esc", "clear filter")]);
+    assert_eq!(bar(&h), ["enter keep filter", "esc clear filter"]);
     h.keys([ch('a'), key(KeyCode::Enter)]);
-    assert!(bar(&h).contains(&("esc", "clear filter")), "a kept filter: esc clears it");
+    assert!(bar(&h).contains(&"esc clear filter".into()), "a kept filter: esc clears it");
     h.keys([key(KeyCode::Esc)]);
-    assert!(!bar(&h).iter().any(|(k, _)| *k == "esc"));
+    assert!(!h.bar_keys().contains(&"esc".into()));
     h.keys([ch(',')]);
-    assert_eq!(bar(&h), [("enter", "edit"), ("esc", "close")]);
+    assert_eq!(bar(&h), ["enter edit", "esc close"]);
     h.keys([key(KeyCode::Enter)]);
-    assert_eq!(bar(&h), [("enter", "save"), ("esc", "cancel")]);
+    assert_eq!(bar(&h), ["enter save", "esc cancel"]);
 }

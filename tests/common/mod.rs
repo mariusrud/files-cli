@@ -394,6 +394,16 @@ impl Harness {
         self.fakes.watch_dirs.lock().unwrap().clone()
     }
 
+    /// The key bar, each hint as "key word": `l go in`.
+    pub fn bar(&self) -> Vec<String> {
+        self.app.hints().iter().map(|(k, w)| format!("{k} {w}")).collect()
+    }
+
+    /// The key bar's keys alone.
+    pub fn bar_keys(&self) -> Vec<String> {
+        self.app.hints().into_iter().map(|(k, _)| k).collect()
+    }
+
     /// A path in the scratch tree, as the fakes record it.
     pub fn path(&self, rel: &str) -> String {
         self.root.join(rel).display().to_string()

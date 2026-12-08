@@ -247,25 +247,91 @@ fn ten_thousand_entries_list_in_under_200_ms() {
 #[test]
 fn the_key_bar_shows_at_most_eight_live_keys() {
     let mut h = harness(sample, "");
-    let bar = |h: &files::app::App| h.hints().iter().map(|(k, _)| *k).collect::<Vec<_>>();
-    let keys = bar(&h.app);
-    assert!(keys.len() <= 8 && keys.last() == Some(&"?"), "{keys:?}");
-    assert!(keys.contains(&"l"), "on a folder, l goes in");
-    assert!(!keys.contains(&"H") && !keys.contains(&"L"), "no history yet: {keys:?}");
+    let has = |h: &Harness, k: &str| h.bar_keys().iter().any(|x| x == k);
+    let keys = h.bar_keys();
+    assert!(keys.len() <= 8 && keys.last().is_some_and(|k| k == "?"), "{keys:?}");
+    assert!(has(&h, "l"), "on a folder, l goes in");
+    assert!(!has(&h, "H") && !has(&h, "L"), "no history yet: {keys:?}");
     h.keys([ch('G')]);
-    assert!(!bar(&h.app).contains(&"l"), "on a file, l does nothing");
+    assert!(!has(&h, "l"), "on a file, l does nothing");
     h.keys([ch('g'), ch('l')]);
-    assert!(bar(&h.app).contains(&"H"));
+    assert!(has(&h, "H"));
     h.keys([ch('H')]);
-    assert!(bar(&h.app).contains(&"L"));
-    // Every key the bar shows is bound to an action.
-    for (k, _) in h.app.hints() {
-        assert!(
-            ["enter", "esc"].contains(&k) || files::actions::lookup(ch(k.chars().next().unwrap())).is_some(),
-            "{k}"
-        );
-    }
+    assert!(has(&h, "L"));
     assert!(h.screen().lines().last().unwrap().contains("? keys"));
+}
+
+/// Every key the bar shows, in every state that changes it, does what its word says: the bar's
+/// keys are read from `ACTIONS`, so a rebind can't leave the bar stale.
+#[test]
+fn every_key_bar_hint_presses_its_action() {
+    use files::actions::Action::{self, *};
+    let does: &[(&str, Action)] = &[
+        ("go in", Enter),
+        ("more", Menu),
+        ("paste", Paste),
+        ("paste into", PasteInto),
+        ("move here", Paste),
+        ("copy", Copy),
+        ("cut", Cut),
+        ("jobs", Jobs),
+        ("find", Find),
+        ("clear", Cancel),
+        ("clear filter", Cancel),
+        ("trash", Trash),
+        ("up", Parent),
+        ("back", HistoryBack),
+        ("forward", HistoryForward),
+        ("open", OpenDefault),
+        ("reveal", Reveal),
+        ("info", Info),
+        ("preview", Info),
+        ("quit", Quit),
+        ("keys", Help),
+        ("pick", Menu),
+        ("close", Cancel),
+        ("cancel job", Menu),
+        ("edit", Menu),
+    ];
+    let press = |k: &str| match k {
+        "enter" => key(KeyCode::Enter),
+        "esc" => key(KeyCode::Esc),
+        _ => ch(k.chars().next().unwrap()),
+    };
+    let mut h = harness(sample, "");
+    let mut seen = std::collections::HashSet::new();
+    let mut check = |h: &Harness| {
+        for (k, w) in h.app.hints() {
+            let (k, w) = (k.to_string(), w.to_string());
+            let a = does.iter().find(|(x, _)| *x == w).unwrap_or_else(|| panic!("{k} {w}: unknown word")).1;
+            assert_eq!(files::actions::lookup(press(&k)), Some(a), "the bar's {k} {w}");
+            seen.insert(w);
+        }
+    };
+    check(&h);
+    // History both ways, a selection, then a clipboard on a folder, a filter, and overlays.
+    h.keys([ch('l'), ch('h'), ch('H'), ch('H')]);
+    check(&h);
+    h.keys([ch(' ')]);
+    check(&h);
+    h.keys([ch('c'), ch('g')]);
+    check(&h);
+    h.keys([ch('i')]);
+    check(&h);
+    h.keys([ch('/'), ch('a'), key(KeyCode::Enter)]);
+    check(&h);
+    for open in [key(KeyCode::Enter), ch('?'), ch('T'), ch(',')] {
+        h.keys([open]);
+        check(&h);
+        h.keys([key(KeyCode::Esc)]);
+    }
+    // A selection on a file, before history fills the bar.
+    let mut h = harness(sample, "");
+    h.keys([ch('G'), ch(' ')]);
+    check(&h);
+    for w in ["trash", "move here", "paste into", "forward", "clear filter", "pick", "edit", "cancel job"] {
+        assert!(seen.contains(w), "{w} never showed: {seen:?}");
+    }
 }
 
 #[test]

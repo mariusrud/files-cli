@@ -98,9 +98,9 @@ fn shift_f_never_reads_a_placeholder() {
 #[test]
 fn the_key_bar_shows_find_and_the_finds_own_keys() {
     let mut h = harness(sample, "");
-    assert!(h.app.hints().contains(&("f", "find")), "{:?}", h.app.hints());
+    assert!(h.bar().contains(&"f find".into()), "{:?}", h.bar());
     h.keys([ch('f')]);
-    assert_eq!(h.app.hints(), [("enter", "search"), ("esc", "close")]);
+    assert_eq!(h.bar(), ["enter search", "esc close"]);
     h.keys(typed("zzz")).keys([enter()]);
-    assert!(h.app.hints().contains(&("f", "walk this tree")), "{:?}", h.app.hints());
+    assert!(h.bar().contains(&"f walk this tree".into()), "{:?}", h.bar());
 }

@@ -174,7 +174,7 @@ fn a_clash_asks_and_keep_both_is_the_default() {
     let s = h.screen();
     assert!(s.contains("Keep both") && s.contains("Replace") && s.contains("Skip"), "{s}");
     assert!(s.contains("Apply to all"), "{s}");
-    assert_eq!(h.app.hints().iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["enter", "←/→", "a", "esc"]);
+    assert_eq!(h.bar_keys(), ["enter", "←/→", "a", "esc"]);
     h.keys([key(KeyCode::Enter)]); // Keep both
     h.until("the second clash", |h| h.screen().contains("same.txt is already in"));
     h.keys([key(KeyCode::Right), key(KeyCode::Right), key(KeyCode::Enter)]).settle(); // Skip
@@ -242,17 +242,18 @@ fn shift_c_answers_at_once_while_the_pasteboard_is_slow() {
 #[test]
 fn the_key_bar_offers_the_clipboard_keys_when_they_work() {
     let mut h = harness(sample, "");
-    let bar = |h: &Harness| h.app.hints().iter().map(|(k, _)| *k).collect::<Vec<_>>();
-    assert!(!bar(&h).contains(&"v") && !bar(&h).contains(&"esc"), "nothing to paste: {:?}", bar(&h));
+    let bar = |h: &Harness| h.bar_keys();
+    let has = |b: &[String], k: &str| b.iter().any(|x| x == k);
+    assert!(!has(&bar(&h), "v") && !has(&bar(&h), "esc"), "nothing to paste: {:?}", bar(&h));
     h.keys([ch(' ')]);
     let b = bar(&h);
-    assert!(b.contains(&"c") && b.contains(&"x") && b.contains(&"v") && b.contains(&"esc"), "{b:?}");
+    assert!(has(&b, "c") && has(&b, "x") && has(&b, "v") && has(&b, "esc"), "{b:?}");
     h.keys([ch('c')]);
     let b = bar(&h);
-    assert!(b.contains(&"v") && b.contains(&"V") && !b.contains(&"x"), "{b:?}");
-    assert!(b.len() <= 8 && b.last() == Some(&"?"));
+    assert!(has(&b, "v") && has(&b, "V") && !has(&b, "x"), "{b:?}");
+    assert!(b.len() <= 8 && b.last().is_some_and(|k| k == "?"));
     h.keys([ch('G')]);
-    assert!(!bar(&h).contains(&"V"), "V needs a highlighted folder");
+    assert!(!has(&bar(&h), "V"), "V needs a highlighted folder");
     h.keys([ch('T')]);
     assert_eq!(bar(&h), ["enter", "esc"]);
 }
@@ -262,9 +263,9 @@ fn the_key_bar_offers_t_while_a_job_runs() {
     let mut h = harness(|r| std::fs::write(r.join("big.bin"), vec![0u8; 4 << 20]).unwrap(), "");
     *h.fakes.chunk_delay.lock().unwrap() = std::time::Duration::from_millis(50);
     h.keys([ch('c'), ch('v')]);
-    assert!(h.app.hints().iter().any(|(k, _)| *k == "T"), "{:?}", h.app.hints());
+    assert!(h.bar_keys().contains(&"T".into()), "{:?}", h.bar());
     h.settle();
-    assert!(!h.app.hints().iter().any(|(k, _)| *k == "T"));
+    assert!(!h.bar_keys().contains(&"T".into()));
 }
 
 #[test]
