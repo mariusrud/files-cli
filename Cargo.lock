@@ -377,7 +377,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "files"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1273,6 +1273,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 [[package]]
 name = "tui-story"
 version = "0.1.0"
+source = "git+https://github.com/mariusrud/tui-story?tag=v0.1.0#0b4dd2db765243d363c7646960f11158d13f46ba"
 dependencies = [
  "libc",
  "ratatui",
