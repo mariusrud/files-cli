@@ -235,7 +235,7 @@ fn ten_thousand_entries_list_in_under_200_ms() {
     let took = t.elapsed();
     assert!(took < Duration::from_millis(200), "took {took:?}");
     h.app.wait();
-    // Moving through it keeps up: a thousand key presses, drawn each time, well within key repeat.
+    // Moving through it keeps up: a hundred key presses, drawn each time, within a second.
     let t = Instant::now();
     for _ in 0..100 {
         h.keys_now([ch('j')]);
@@ -374,12 +374,14 @@ fn the_terminal_cursor_sits_on_the_highlighted_row() {
     assert_eq!(p.x, 24, "the current column starts a fifth of the way across");
 }
 
-/// The scratch folder's parent column is the first thing every test lists. It must be a private
-/// folder, not the shared temp folder (`$TMPDIR` held 150,000 entries when every job test hit
-/// its 10 s wait at once: each harness was listing and sorting it).
+/// No test lists the shared temp folder (`$TMPDIR` held 150,000 entries when every job test hit
+/// its 10 s wait at once: each harness was listing and sorting it). The scratch folder's parent
+/// column is the first thing every test lists, and a test that goes up from the scratch root lists
+/// that folder's parent too: both are private, holding only the way down.
 #[test]
-fn the_scratch_folders_parent_holds_only_it() {
+fn the_scratch_folders_parent_and_grandparent_hold_only_it() {
     let h = harness(sample, "");
-    let parent = h.root.parent().unwrap();
-    assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1, "{}", parent.display());
+    for up in h.root.ancestors().skip(1).take(2) {
+        assert_eq!(std::fs::read_dir(up).unwrap().count(), 1, "{}", up.display());
+    }
 }

@@ -512,22 +512,33 @@ impl App {
 
     /// Waits for all background work in flight (tests, and nothing else).
     pub fn wait(&mut self) {
-        self.wait_until(|a| !a.busy());
+        self.wait_until("background work", |a| !a.busy());
     }
 
     /// Waits for every job too, and the listings they refreshed (tests, and nothing else).
     pub fn wait_jobs(&mut self) {
-        self.wait_until(|a| !a.busy() && a.jobs.idle());
+        self.wait_until("background work and jobs", |a| !a.busy() && a.jobs.idle());
     }
 
-    fn wait_until(&mut self, done: impl Fn(&App) -> bool) {
+    /// Takes background results until `done` holds; panics, naming `what` and what is still
+    /// running, after 10 s without a result.
+    fn wait_until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
         while !done(self) {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
                 Ok(d) => {
                     self.done(d);
                     self.retarget();
                 }
-                Err(RecvTimeoutError::Timeout) => panic!("background work still running after 10 s"),
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "still waiting for {what} after 10 s: listing {:?}, looking at {:?}, sizing {:?}, \
+                     {} downloads, find running {}, jobs idle {}",
+                    self.in_flight,
+                    self.looking,
+                    self.sizing,
+                    self.fetching,
+                    self.searching,
+                    self.jobs.idle()
+                ),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }

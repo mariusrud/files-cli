@@ -161,7 +161,8 @@ fn a_cloud_only_folder_is_never_listed() {
     assert!(s.contains("Online only") && !s.contains("a.jpg"), "the preview says so: {s}");
     h.keys([ch('l')]);
     assert_eq!(h.at(), "Drive", "l stays put");
-    let s = h.screen();
+    // Wide enough for the status line's message after the scratch path.
+    let s = h.screen_sized(200, 24);
     assert!(s.contains("Photos is online only"), "l explains: {s}");
     let photos = h.root.join("Drive/Photos");
     assert!(!h.fakes.reads.lock().unwrap().contains(&photos), "the folder was never listed");
@@ -188,7 +189,7 @@ fn the_menu_downloads_a_placeholder_and_removes_a_download() {
     assert!(s.contains("Download") && !s.contains("Remove download"), "{s}");
     h.keys([ch('G'), key(KeyCode::Enter)]);
     assert_eq!(h.host(), vec![format!("download:{}", h.path("Drive/doc.txt"))]);
-    let s = h.screen();
+    let s = h.screen_sized(200, 24);
     assert!(s.contains("Downloaded doc.txt") && s.contains("doc.txt ") && !s.contains("doc.txt ☁"), "{s}");
     // Now it is a downloaded cloud file: the menu offers to remove the download instead.
     h.keys([key(KeyCode::Enter)]);

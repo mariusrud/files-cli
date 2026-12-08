@@ -250,13 +250,14 @@ pub fn harness(make: impl FnOnce(&Path), start: &str) -> Harness {
 
 /// `harness`, with the fakes set up (slow or private folders) before the app's first listing.
 pub fn harness_with(make: impl FnOnce(&Path), start: &str, fake: impl FnOnce(&Fakes)) -> Harness {
-    // The scratch folder sits alone in a private folder: its parent column is listed first thing,
-    // and the shared temp folder can hold 100,000+ entries (`tui.rs::the_scratch_folders_parent_holds_only_it`).
-    // Named, not tempdir()'s `.tmp…`: a dot name is hidden in its own parent column.
+    // The scratch folder sits two private folders deep, so neither its parent column nor, one `h`
+    // up, its parent's parent column is the shared temp folder, which can hold 100,000+ entries
+    // (`tui.rs::the_scratch_folders_parent_and_grandparent_hold_only_it`). Named, not tempdir()'s
+    // `.tmp…`: a dot name is hidden in its own parent column.
     let dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("files-test");
-    std::fs::create_dir(&root).unwrap();
+    let root = dir.path().canonicalize().unwrap().join("scratch").join("files-test");
+    std::fs::create_dir_all(&root).unwrap();
     make(&root);
     let fakes = Arc::new(Fakes::default());
     fake(&fakes);
