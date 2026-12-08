@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use files::app::App;
-use files::fs::{Cloud, Entry, Fs, Hit, ListError, LocalFs, Meta};
+use files::fs::{Change, Changed, Cloud, Entry, Fs, Hit, ListError, LocalFs, Meta, Watch};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -47,6 +47,19 @@ pub struct Fakes {
     pub download_fails: Mutex<Option<String>>,
     /// What the fake Spotlight has indexed; each query is recorded in `host` as `spotlight:<name>`.
     pub spotlight: Mutex<Vec<PathBuf>>,
+    /// While set at start, the watch is the test's: it hears nothing on its own, and the test
+    /// speaks for it (`Harness::watch_says`).
+    pub manual_watch: AtomicBool,
+    /// The manual watch: where it reports, and the folders the app last pointed it at.
+    pub watch_to: Mutex<Option<Changed>>,
+    pub watch_dirs: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+struct ManualWatch(Arc<Mutex<Vec<PathBuf>>>);
+impl Watch for ManualWatch {
+    fn set(&mut self, dirs: &[PathBuf]) {
+        *self.0.lock().unwrap() = dirs.to_vec();
+    }
 }
 
 pub struct FakeFs(pub Arc<Fakes>);
@@ -188,6 +201,14 @@ impl Fs for FakeFs {
         self.0.dataless.lock().unwrap().remove(path);
         self.0.downloaded.lock().unwrap().insert(path.to_path_buf());
         Ok(())
+    }
+    /// The real watch (FSEvents on the scratch tree), unless `manual_watch`.
+    fn watch(&self, changed: Changed) -> anyhow::Result<Box<dyn Watch>> {
+        if self.0.manual_watch.load(Ordering::SeqCst) {
+            *self.0.watch_to.lock().unwrap() = Some(changed);
+            return Ok(Box::new(ManualWatch(self.0.watch_dirs.clone())));
+        }
+        LocalFs.watch(changed)
     }
     fn evict(&self, path: &Path) -> anyhow::Result<()> {
         self.record("evict", path)?;
@@ -349,6 +370,20 @@ impl Harness {
 
     pub fn host(&self) -> Vec<String> {
         self.fakes.host.lock().unwrap().clone()
+    }
+
+    /// Speaks for the manual watch (`Fakes::manual_watch`), then takes what it set off.
+    pub fn watch_says(&mut self, c: Change) -> &mut Self {
+        let to = self.fakes.watch_to.lock().unwrap().clone().expect("a manual watch");
+        to(c);
+        self.app.poll();
+        self.app.wait();
+        self
+    }
+
+    /// The folders the app last pointed the manual watch at.
+    pub fn watch_dirs(&self) -> Vec<PathBuf> {
+        self.fakes.watch_dirs.lock().unwrap().clone()
     }
 
     /// A path in the scratch tree, as the fakes record it.

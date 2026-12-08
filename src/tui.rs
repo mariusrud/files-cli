@@ -1,4 +1,5 @@
-//! The terminal loop: draw, wait briefly for a key, take finished listings, repeat. The kitty
+//! The terminal loop: draw, wait briefly for a key, take finished listings and changes the watch
+//! saw, repeat. The kitty
 //! keyboard protocol is asked for where the terminal has it, so keys arrive unambiguous. `e`
 //! suspends the loop: the terminal is handed to `$EDITOR`, then taken back.
 
@@ -54,7 +55,6 @@ pub fn run(app: &mut App) -> Result<()> {
                 }
             }
             app.poll();
-            app.tick();
         }
         Ok(())
     })();

@@ -5,6 +5,10 @@
 //! Listing never runs on the UI thread: `request` hands a folder to a thread, which lists, hides
 //! and sorts it, and `poll` takes the result. Until a folder's first listing lands its column says
 //! "loading"; a folder listed before keeps showing that listing while the new one comes.
+//!
+//! The visible folders (parent, current, previewed) are watched (`Fs::watch`, re-targeted by
+//! `retarget` as you move): a change lists its folder again and drops the changed path's cached
+//! look and the sizes of the folders holding it. `R` does the same for everything shown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,7 +22,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::actions::{self, Action};
 use crate::clipboard::Clip;
 use crate::find::{self, FindView, Found, Mode};
-use crate::fs::{Cloud, Entry, Fs, ListError};
+use crate::fs::{Change, Cloud, Entry, Fs, ListError, Watch};
 use crate::jobs::{self, Answer, Jobs, Outcome, Resolution};
 use crate::listing::{self, Sort};
 use crate::menu::MenuView;
@@ -80,10 +84,9 @@ enum Done {
     Found(u64, Result<Vec<Found>, String>),
     /// A paste's name clash, from the job's thread (`ops.rs`).
     Conflict(Question),
+    /// What the watch saw (`Fs::watch`).
+    Changed(Change),
 }
-
-/// How often the open folder is checked for having vanished (live refresh replaces this).
-const GONE_CHECK: Duration = Duration::from_secs(1);
 
 pub struct App {
     pub fs: Arc<dyn Fs>,
@@ -93,6 +96,21 @@ pub struct App {
     /// Each folder's entries as read, so the sort, hidden and filter re-apply without re-listing.
     raw: HashMap<PathBuf, Raw>,
     in_flight: HashSet<PathBuf>,
+    /// Folders that changed while being listed: listed again once that listing lands.
+    stale: HashSet<PathBuf>,
+    /// When each listing in flight began, and when each stale folder may list again: as long
+    /// after its last listing landed as that listing took, so a huge folder that keeps changing
+    /// (`$TMPDIR`, a busy Downloads) is listed at most half the time.
+    started: HashMap<PathBuf, Instant>,
+    due: HashMap<PathBuf, Instant>,
+    /// Looks and folder sizes in flight whose path changed meanwhile: dropped when they land.
+    stale_looks: HashSet<PathBuf>,
+    stale_sizes: HashSet<PathBuf>,
+    /// The watch on the visible folders; the folders it was last pointed at, and those it says
+    /// it covers.
+    watch: Option<Box<dyn Watch>>,
+    watched: Vec<PathBuf>,
+    live: Vec<PathBuf>,
     /// The highlighted row per folder: its name, and its index for when the name has gone.
     marks: HashMap<PathBuf, (String, usize)>,
     back: Vec<PathBuf>,
@@ -117,7 +135,6 @@ pub struct App {
     pub offsets: HashMap<PathBuf, usize>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
-    last_check: Instant,
     /// `i`: the preview column shows info instead.
     pub info: bool,
     looks: HashMap<PathBuf, Look>,
@@ -165,6 +182,14 @@ impl App {
             listings: HashMap::new(),
             raw: HashMap::new(),
             in_flight: HashSet::new(),
+            stale: HashSet::new(),
+            started: HashMap::new(),
+            due: HashMap::new(),
+            stale_looks: HashSet::new(),
+            stale_sizes: HashSet::new(),
+            watch: None,
+            watched: vec![],
+            live: vec![],
             marks: HashMap::new(),
             back: vec![],
             forward: vec![],
@@ -183,7 +208,6 @@ impl App {
             offsets: HashMap::new(),
             tx,
             rx,
-            last_check: Instant::now(),
             info: false,
             looks: HashMap::new(),
             looking: HashSet::new(),
@@ -205,7 +229,15 @@ impl App {
             }
             dir = app.nearest_dir(&dir);
         }
+        let watch_tx = app.tx.clone();
+        match app.fs.watch(Arc::new(move |c| {
+            let _ = watch_tx.send(Done::Changed(c));
+        })) {
+            Ok(w) => app.watch = Some(w),
+            Err(e) => app.message = Some(format!("Live refresh is off ({e:#}): R refreshes")),
+        }
         app.go(dir);
+        app.retarget();
         app
     }
 
@@ -221,6 +253,8 @@ impl App {
         if !self.in_flight.insert(dir.to_path_buf()) {
             return;
         }
+        self.due.remove(dir);
+        self.started.insert(dir.to_path_buf(), Instant::now());
         self.listings.entry(dir.to_path_buf()).or_insert(Listing::Loading);
         let (fs, tx, dir) = (self.fs.clone(), self.tx.clone(), dir.to_path_buf());
         let (sort, hidden) = (self.state.sort, self.state.show_hidden);
@@ -242,6 +276,10 @@ impl App {
 
     fn accept(&mut self, (dir, listed): Listed) {
         self.in_flight.remove(&dir);
+        let took = self.started.remove(&dir).map(|t| t.elapsed()).unwrap_or_default();
+        if self.stale.remove(&dir) {
+            self.due.insert(dir.clone(), Instant::now() + took);
+        }
         let gone = matches!(listed, Err(ListError::Gone));
         match listed {
             Ok((raw, (sort, hidden, shown))) => {
@@ -276,11 +314,19 @@ impl App {
             Done::Listed(l) => self.accept(l),
             Done::Looked(p, look) => {
                 self.looking.remove(&p);
-                self.looks.insert(p, look);
+                if self.stale_looks.remove(&p) {
+                    self.request_preview();
+                } else {
+                    self.looks.insert(p, look);
+                }
             }
             Done::Sized(p, n) => {
                 self.sizing.remove(&p);
-                self.sizes.insert(p, n);
+                if self.stale_sizes.remove(&p) {
+                    self.request_preview();
+                } else {
+                    self.sizes.insert(p, n);
+                }
             }
             Done::Found(n, found) if n == self.search_gen => {
                 self.searching = false;
@@ -309,6 +355,97 @@ impl App {
                 self.questions.push_back(q);
                 self.ask_next();
             }
+            Done::Changed(Change::Paths(paths)) => self.changed(&paths),
+            Done::Changed(Change::Watching(now)) => self.now_watching(now),
+            Done::Changed(Change::Lost) => self.refresh(),
+        }
+    }
+
+    /// The folders on screen: the parent, the current folder and the previewed folder.
+    fn visible(&self) -> Vec<PathBuf> {
+        self.cwd
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain([self.cwd.clone()])
+            .chain(self.preview_dir())
+            .collect()
+    }
+
+    /// Points the watch at the visible folders, when they have changed.
+    fn retarget(&mut self) {
+        let visible = self.visible();
+        if visible != self.watched
+            && let Some(w) = &mut self.watch
+        {
+            w.set(&visible);
+            self.watched = visible;
+        }
+    }
+
+    /// The watch saw `paths` change: their folders, where shown, list again; their cached looks
+    /// and the sizes of the folders holding them are dropped.
+    fn changed(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.looks.remove(p);
+            if self.looking.contains(p) {
+                self.stale_looks.insert(p.clone());
+            }
+            self.sizes.retain(|d, _| !p.starts_with(d));
+            self.stale_sizes.extend(self.sizing.iter().filter(|d| p.starts_with(d)).cloned());
+            for dir in [Some(p.as_path()), p.parent()].into_iter().flatten() {
+                if self.watched.iter().any(|w| w == dir) {
+                    self.list_again(dir);
+                }
+            }
+        }
+        self.request_preview();
+    }
+
+    /// Whether the watch covers every visible folder (tests, and nothing else).
+    pub fn watching(&self) -> bool {
+        self.watch.is_some() && self.live == self.visible()
+    }
+
+    /// The watch covers `now`. Those it began on only now changed unseen since they were listed
+    /// and looked at, so they list again and their items are looked at afresh.
+    fn now_watching(&mut self, now: Vec<PathBuf>) {
+        let dirs: Vec<PathBuf> = now.iter().filter(|d| !self.live.contains(d)).cloned().collect();
+        self.live = now;
+        let within = |p: &Path| dirs.iter().any(|d| p == d || p.parent() == Some(d));
+        self.looks.retain(|p, _| !within(p));
+        self.sizes.retain(|p, _| !within(p));
+        self.stale_looks.extend(self.looking.iter().filter(|p| within(p)).cloned());
+        self.stale_sizes.extend(self.sizing.iter().filter(|p| within(p)).cloned());
+        for d in &dirs {
+            self.list_again(d);
+        }
+        self.request_preview();
+    }
+
+    /// `R`: lists every visible folder again, and looks at the highlighted item afresh.
+    fn refresh(&mut self) {
+        self.looks.clear();
+        self.sizes.clear();
+        self.stale_looks.extend(self.looking.iter().cloned());
+        self.stale_sizes.extend(self.sizing.iter().cloned());
+        for d in self.visible() {
+            self.due.remove(&d);
+            self.list_again(&d);
+        }
+        self.request_preview();
+    }
+
+    /// Lists a shown folder again: now, or once the listing in flight lands and its wait
+    /// (`due`) is over, so a burst of changes costs one listing more.
+    fn list_again(&mut self, dir: &Path) {
+        if !self.listings.contains_key(dir) || self.due.contains_key(dir) {
+            return;
+        }
+        if self.in_flight.contains(dir) {
+            self.stale.insert(dir.to_path_buf());
+        } else {
+            self.request(dir);
         }
     }
 
@@ -335,10 +472,21 @@ impl App {
     /// Takes finished background work without waiting. True when anything changed.
     pub fn poll(&mut self) -> bool {
         let mut any = false;
+        let now = Instant::now();
+        let ready: Vec<PathBuf> = self.due.iter().filter(|(_, t)| **t <= now).map(|(d, _)| d.clone()).collect();
+        for d in ready {
+            self.due.remove(&d);
+            if self.listings.contains_key(&d) {
+                self.request(&d);
+                any = true;
+            }
+        }
         while let Ok(d) = self.rx.try_recv() {
             self.done(d);
             any = true;
         }
+        // Once per poll, not per message: a burst of changes is thousands of messages.
+        self.retarget();
         any
     }
 
@@ -375,24 +523,13 @@ impl App {
     fn wait_until(&mut self, done: impl Fn(&App) -> bool) {
         while !done(self) {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(d) => self.done(d),
+                Ok(d) => {
+                    self.done(d);
+                    self.retarget();
+                }
                 Err(RecvTimeoutError::Timeout) => panic!("background work still running after 10 s"),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-        }
-    }
-
-    /// Runs between keys: notices that the open folder has vanished.
-    pub fn tick(&mut self) {
-        if self.last_check.elapsed() >= GONE_CHECK {
-            self.check_gone();
-        }
-    }
-
-    pub fn check_gone(&mut self) {
-        self.last_check = Instant::now();
-        if !self.fs.is_dir(&self.cwd) {
-            self.fall_back();
         }
     }
 
@@ -722,6 +859,7 @@ impl App {
         self.key(k);
         // A dialog just closed: a name clash still waiting shows now.
         self.ask_next();
+        self.retarget();
     }
 
     fn key(&mut self, k: KeyEvent) {
@@ -911,6 +1049,7 @@ impl App {
                 let _ = self.state.save_to(&self.state_path);
             }
             Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Refresh => self.refresh(),
             Find => self.open_find(Mode::Spotlight),
             SearchContents => self.open_find(Mode::Contents),
             Quit => self.quit = true,
