@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::KeyEvent;
+use tui_story::ratatui::crossterm::event::KeyEvent;
 
-use crate::actions::{self, Action};
+use crate::actions::{self, ACTIONS, Action};
 use crate::clipboard::Clip;
 use crate::find::{self, FindView, Found, Mode};
 use crate::fs::{Change, Cloud, Entry, Fs, ListError, Watch};
@@ -32,7 +32,12 @@ use crate::preview::{self, Look};
 use crate::selection::Selection;
 use crate::settings::{self, Settings, SettingsView};
 use crate::state::{State, tilde};
-use crate::text::Field;
+use tui_story::help::Help;
+use tui_story::keybar::KeyBar;
+use tui_story::keys::{Exit, Universal};
+use tui_story::list::{List, Step};
+use tui_story::status::Status;
+use tui_story::{Edit, Field};
 
 pub enum Listing {
     Loading,
@@ -44,12 +49,8 @@ pub enum Overlay {
     Menu(MenuView),
     Settings(SettingsView),
     /// `T`: the running jobs; Enter cancels the highlighted one.
-    Jobs {
-        sel: usize,
-    },
-    Help {
-        scroll: usize,
-    },
+    Jobs(List),
+    Help(Help),
     Find(FindView),
     /// `D`'s "Move to the Trash?"
     Confirm(ConfirmView),
@@ -65,16 +66,6 @@ type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
 type Raw = (bool, Vec<Entry>);
 /// Entries as shown, with the sort and hidden setting the listing thread saw.
 type Shown = (Sort, bool, Vec<Entry>);
-
-/// What a key did to a list overlay (`App::list_key`).
-pub(crate) enum ListKey {
-    /// Closed it, or quit.
-    Closed,
-    /// Moved its highlight, or nothing.
-    Moved,
-    /// Not a list key: the overlay's own action, if any.
-    Other(Action),
-}
 
 /// What the background threads send back.
 enum Done {
@@ -123,7 +114,10 @@ pub struct App {
     /// The `/` filter on the open folder; `filtering` while it is being typed.
     pub filter: Field,
     pub filtering: bool,
-    pub message: Option<String>,
+    /// The status line's message (`tui_story::status`): until the next key or message.
+    pub status: Status,
+    /// Whether the key bar shows (`b`), kept in the state file.
+    pub keybar: KeyBar,
     pub selection: Selection,
     pub clipboard: Option<Clip>,
     /// Copies and moves in the background: the only way the app reaches them.
@@ -164,6 +158,8 @@ impl App {
         let state = State::load_from(&state_path);
         let journal = state_path.parent().unwrap_or(Path::new("/")).join("temp-names");
         let settings = Settings::load_from(&settings_path);
+        let mut keybar = KeyBar::default();
+        keybar.show(state.show_keys);
         let job_tx = tx.clone();
         let report: jobs::Report = Arc::new(move |e| {
             let _ = job_tx.send(Done::Job(e));
@@ -197,7 +193,8 @@ impl App {
             overlay: None,
             filter: Field::default(),
             filtering: false,
-            message: None,
+            status: Status::default(),
+            keybar,
             selection: Selection::default(),
             clipboard: None,
             quit: false,
@@ -233,7 +230,7 @@ impl App {
             let _ = watch_tx.send(Done::Changed(c));
         })) {
             Ok(w) => app.watch = Some(w),
-            Err(e) => app.message = Some(format!("Live refresh is off ({e:#}): R refreshes")),
+            Err(e) => app.status.info(format!("Live refresh is off ({e:#}): R refreshes")),
         }
         app.go(dir);
         app.retarget();
@@ -325,14 +322,14 @@ impl App {
                 self.searching = false;
                 if let Some(Overlay::Find(v)) = &mut self.overlay {
                     v.searching = false;
-                    v.sel = 0;
+                    v.list = List::new(found.as_ref().map_or(0, Vec::len));
                     v.results = Some(found);
                 }
             }
             Done::Found(..) => {}
             Done::Fetched(p, said) => {
                 self.fetching -= 1;
-                self.message = Some(said);
+                self.status.info(said);
                 self.looks.forget(&p);
                 if let Some(dir) = p.parent() {
                     self.request(dir);
@@ -477,8 +474,8 @@ impl App {
 
     /// A job finished: say so, and list the folders it changed afresh.
     fn job_done(&mut self, o: Outcome) {
-        if o.message.is_some() {
-            self.message = o.message;
+        if let Some(m) = o.message {
+            self.status.info(m);
         }
         for d in o.touched {
             self.relist(&d);
@@ -579,7 +576,7 @@ impl App {
             }
         }
         let _ = self.state.save_to(&self.state_path);
-        self.message = Some(format!("Sorted by {}", self.state.sort.label()));
+        self.status.info(format!("Sorted by {}", self.state.sort.label()));
     }
 
     /// `.`: hidden files on or off, everywhere, remembered.
@@ -587,7 +584,7 @@ impl App {
         self.state.show_hidden = !self.state.show_hidden;
         self.reshow_all();
         let _ = self.state.save_to(&self.state_path);
-        self.message = Some(if self.state.show_hidden { "Hidden files shown" } else { "Hidden files hidden" }.into());
+        self.status.info(if self.state.show_hidden { "Hidden files shown" } else { "Hidden files hidden" });
     }
 
     // ---- where the cursor is ----
@@ -685,7 +682,7 @@ impl App {
     /// Download or Remove download, off the UI thread; the item is looked at afresh after.
     fn fetch(&mut self, path: &Path, download: bool) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.message = Some(if download {
+        self.status.info(if download {
             format!("Downloading {name}…")
         } else {
             format!("Removing the download of {name}…")
@@ -747,7 +744,7 @@ impl App {
         self.search_stop = Arc::new(AtomicBool::new(false));
         self.search_gen += 1;
         self.searching = true;
-        (v.searching, v.results, v.sel) = (true, None, 0);
+        (v.searching, v.results, v.list) = (true, None, List::new(0));
         let (fs, tx, stop, n) = (self.fs.clone(), self.tx.clone(), self.search_stop.clone(), self.search_gen);
         let (mode, root, q) = (v.mode, v.root.clone(), v.query.as_str().trim().to_string());
         std::thread::spawn(move || {
@@ -797,7 +794,7 @@ impl App {
         self.listings.remove(&gone);
         self.raw.remove(&gone);
         let name = gone.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.message = Some(format!("{name} is gone: showing its nearest parent"));
+        self.status.info(format!("{name} is gone: showing its nearest parent"));
         self.go(to);
     }
 
@@ -826,7 +823,7 @@ impl App {
             return;
         }
         if e.dataless {
-            self.message = Some(format!("{} is online only: Enter › Download fetches it", e.name));
+            self.status.info(format!("{} is online only: Enter › Download fetches it", e.name));
             return;
         }
         let path = self.cwd.join(&e.name);
@@ -834,7 +831,7 @@ impl App {
             match self.fs.resolve(&path) {
                 Ok(t) => t,
                 Err(err) => {
-                    self.message = Some(format!("{}: {err}", e.name));
+                    self.status.info(format!("{}: {err}", e.name));
                     return;
                 }
             }
@@ -861,15 +858,41 @@ impl App {
         self.retarget();
     }
 
+    /// A bracketed paste: one insert into the field being typed (a name, the filter, a find, a
+    /// favorite), never keys, so a pasted line end doesn't submit it. Outside a field it does nothing.
+    pub fn handle_paste(&mut self, text: &str) {
+        let edit = match &mut self.overlay {
+            Some(Overlay::Prompt(v)) => v.prompt.paste(text),
+            Some(Overlay::Find(v)) if v.editing => v.query.paste(text),
+            Some(Overlay::Settings(SettingsView { editing: Some(f), .. })) => f.paste(text),
+            None if self.filtering => self.filter.paste(text),
+            _ => return,
+        };
+        if self.overlay.is_none() && edit == Edit::Changed {
+            self.refilter();
+        }
+    }
+
+    /// A text field has focus: the terminal shows its bar cursor (`tui_story::Guard::typing`).
+    pub fn typing(&self) -> bool {
+        match &self.overlay {
+            Some(Overlay::Prompt(_)) => true,
+            Some(Overlay::Find(v)) => v.editing,
+            Some(Overlay::Settings(v)) => v.editing.is_some(),
+            Some(_) => false,
+            None => self.filtering,
+        }
+    }
+
     fn key(&mut self, k: KeyEvent) {
-        self.message = None;
+        self.status.key();
         match self.overlay.take() {
             Some(Overlay::Conflict(v)) => return self.conflict_key(v, k),
             Some(Overlay::Confirm(v)) => return self.confirm_key(v, k),
             Some(Overlay::Prompt(v)) => return self.prompt_key(v, k),
             Some(Overlay::Menu(m)) => return self.menu_key(m, k),
-            Some(Overlay::Help { scroll }) => return self.help_key(scroll, k),
-            Some(Overlay::Jobs { sel }) => return self.jobs_key(sel, k),
+            Some(Overlay::Help(h)) => return self.help_key(h, k),
+            Some(Overlay::Jobs(l)) => return self.jobs_key(l, k),
             Some(Overlay::Settings(v)) => return self.settings_key(v, k),
             Some(Overlay::Find(v)) => return self.find_key(v, k),
             None => {}
@@ -877,7 +900,7 @@ impl App {
         if self.filtering {
             return self.filter_key(k);
         }
-        match actions::lookup(k) {
+        match actions::action_of(k) {
             // Esc peels the filter first.
             Some(Action::Cancel) if !self.filter.is_empty() => self.clear_filter(),
             Some(Action::Favorite) => self.favorite(actions::favorite_of(k).unwrap_or(0)),
@@ -893,42 +916,12 @@ impl App {
         }
     }
 
-    /// The keys every list overlay shares: Esc (and the overlay's own `closes`) closes it, Quit
-    /// quits, and Up, Down, Top and Bottom move `sel` within `0..=last`.
-    pub(crate) fn list_key(&mut self, k: KeyEvent, sel: &mut usize, last: usize, closes: &[Action]) -> ListKey {
-        match actions::lookup(k) {
-            Some(Action::Quit) => {
-                self.quit = true;
-                ListKey::Closed
-            }
-            Some(a) if a == Action::Cancel || closes.contains(&a) => ListKey::Closed,
-            Some(Action::Up) => {
-                *sel = sel.saturating_sub(1);
-                ListKey::Moved
-            }
-            Some(Action::Down) => {
-                *sel = (*sel + 1).min(last);
-                ListKey::Moved
-            }
-            Some(Action::Top) => {
-                *sel = 0;
-                ListKey::Moved
-            }
-            Some(Action::Bottom) => {
-                *sel = last;
-                ListKey::Moved
-            }
-            Some(a) => ListKey::Other(a),
-            None => ListKey::Moved,
+    fn help_key(&mut self, mut h: Help, k: KeyEvent) {
+        match h.key(ACTIONS, k) {
+            Some(Exit::Quit) => self.quit = true,
+            Some(Exit::Close) => {}
+            None => self.overlay = Some(Overlay::Help(h)),
         }
-    }
-
-    fn help_key(&mut self, mut scroll: usize, k: KeyEvent) {
-        let last = actions::help_lines().len().saturating_sub(1);
-        if let ListKey::Closed = self.list_key(k, &mut scroll, last, &[Action::Help]) {
-            return;
-        }
-        self.overlay = Some(Overlay::Help { scroll });
     }
 
     pub fn run(&mut self, a: Action) {
@@ -969,21 +962,25 @@ impl App {
             NewFile => self.new_item(false),
             Trash => self.trash_ask(self.targets()),
             Edit => self.edit(None),
-            Jobs => self.overlay = Some(Overlay::Jobs { sel: 0 }),
+            Jobs => {
+                let n = self.jobs.running().count();
+                self.overlay = Some(Overlay::Jobs(List::new(n).closing(&[Universal::Parent])));
+            }
             Info => {
                 self.info = !self.info;
                 self.request_preview();
             }
             Action::Filter => self.filtering = true,
             Action::Favorite => {} // needs its digit: `handle_key`
-            Action::Settings => self.overlay = Some(Overlay::Settings(SettingsView { sel: 0, editing: None })),
+            Action::Settings => self.overlay = Some(Overlay::Settings(SettingsView::new())),
             Action::Sort => self.cycle_sort(),
             Action::Hidden => self.toggle_hidden(),
             ToggleKeys => {
-                self.state.show_keys = !self.state.show_keys;
+                self.keybar.toggle();
+                self.state.show_keys = self.keybar.shown();
                 let _ = self.state.save_to(&self.state_path);
             }
-            Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Help => self.overlay = Some(Overlay::Help(tui_story::help::Help::new(ACTIONS))),
             Refresh => self.refresh(),
             Find => self.open_find(Mode::Spotlight),
             SearchContents => self.open_find(Mode::Contents),
@@ -1000,21 +997,25 @@ impl App {
         }
     }
 
-    fn jobs_key(&mut self, mut sel: usize, k: KeyEvent) {
+    fn jobs_key(&mut self, mut list: List, k: KeyEvent) {
         let ids: Vec<_> = self.jobs.running().map(|j| j.id).collect();
-        let last = ids.len().saturating_sub(1);
-        match self.list_key(k, &mut sel, last, &[Action::Jobs, Action::Parent]) {
-            ListKey::Closed => return,
-            ListKey::Other(Action::Menu) => {
-                if let Some(id) = ids.get(sel.min(last)) {
+        list.set_len(ids.len());
+        match list.key(ACTIONS, k, |_| true) {
+            Step::Close | Step::Other(Action::Jobs) => return,
+            Step::Quit => {
+                self.quit = true;
+                return;
+            }
+            Step::Pick(i) => {
+                if let Some(id) = ids.get(i) {
                     self.jobs.cancel(*id);
-                    self.message = Some("Cancelling…".into());
+                    self.status.info("Cancelling…");
                 }
                 return;
             }
             _ => {}
         }
-        self.overlay = Some(Overlay::Jobs { sel });
+        self.overlay = Some(Overlay::Jobs(list));
     }
 
     /// An item verb on a path (the highlighted row, the folder itself, or the menu's item).
@@ -1028,10 +1029,10 @@ impl App {
             Action::Download | Action::RemoveDownload => return self.fetch(path, a == Action::Download),
             _ => return,
         };
-        self.message = Some(match result {
-            Ok(()) => done,
-            Err(e) => format!("{name}: {e:#}"),
-        });
+        match result {
+            Ok(()) => self.status.info(done),
+            Err(e) => self.status.error(format!("{name}: {e:#}")),
+        }
     }
 }
 

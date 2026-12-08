@@ -1,66 +1,42 @@
-//! The terminal loop: draw, wait briefly for a key, take finished listings and changes the watch
-//! saw, repeat. The kitty
-//! keyboard protocol is asked for where the terminal has it, so keys arrive unambiguous. `e`
-//! suspends the loop: the terminal is handed to `$EDITOR`, then taken back.
+//! The terminal loop: draw, wait briefly for a key or a paste, take finished listings and changes
+//! the watch saw, repeat. The terminal is `tui-story`'s guard: kitty keys where the terminal has
+//! them, bracketed paste, the bar cursor while a field has focus, and everything restored on quit
+//! or a crash. `e` suspends the loop: the guard hands the terminal to `$EDITOR`, then takes it back.
 
-use std::io::stdout;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
-use ratatui::crossterm::event::{
-    self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use tui_story::Guard;
+use tui_story::ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::app::App;
 use crate::ui;
 
 pub fn run(app: &mut App) -> Result<()> {
-    let mut terminal = ratatui::init();
-    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
-    let enhance = || {
-        if enhanced {
-            let _ =
-                execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
-        }
-    };
-    let unenhance = || {
-        if enhanced {
-            let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
-        }
-    };
-    enhance();
-    let result = (|| -> Result<()> {
-        while !app.quit {
-            terminal.draw(|f| ui::draw(f, app))?;
-            if event::poll(Duration::from_millis(50))?
-                && let Event::Key(k) = event::read()?
-                && k.kind != KeyEventKind::Release
-            {
-                app.handle_key(k);
+    let (guard, mut terminal) = Guard::enter()?;
+    while !app.quit {
+        guard.typing(app.typing())?;
+        terminal.draw(|f| ui::draw(f, app))?;
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => app.handle_key(k),
+                Event::Paste(text) => app.handle_paste(&text),
+                _ => {}
             }
-            if let Some(path) = app.take_edit() {
-                unenhance();
-                ratatui::restore();
-                let said = edit(&path);
-                terminal = ratatui::init();
-                enhance();
-                terminal.clear()?;
-                app.edited(&path);
-                if let Err(e) = said {
-                    app.message = Some(format!("$EDITOR: {e:#}"));
-                }
-            }
-            app.poll();
         }
-        Ok(())
-    })();
-    unenhance();
-    ratatui::restore();
-    result
+        if let Some(path) = app.take_edit() {
+            let said = guard.suspend(|| edit(&path))?;
+            terminal.clear()?;
+            app.edited(&path);
+            if let Err(e) = said {
+                app.status.error(format!("$EDITOR: {e:#}"));
+            }
+        }
+        app.poll();
+    }
+    Ok(())
 }
 
 /// Runs `$EDITOR` (else `vi`) on the file through the shell, so an `$EDITOR` with arguments

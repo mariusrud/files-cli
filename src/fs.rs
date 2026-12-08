@@ -448,11 +448,7 @@ impl Fs for LocalFs {
     }
 
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()> {
-        use std::io::Write;
-        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
-        child.stdin.take().expect("piped").write_all(text.as_bytes())?;
-        child.wait()?;
-        Ok(())
+        Ok(tui_story::paths::to_pasteboard(text)?)
     }
 
     fn watch(&self, changed: Changed) -> anyhow::Result<Box<dyn Watch>> {

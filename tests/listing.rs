@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use tui_story::ratatui::crossterm::event::KeyCode;
 
 /// The current column's rows as drawn, top to bottom: each name without a folder's `/`, then the
 /// extra field when the sort shows one. Narrow, so only the current column draws.
@@ -86,10 +86,6 @@ fn dot_shows_hidden_files_and_sort_and_hidden_survive_a_restart() {
     assert!(!rows(&mut h).contains(&".dotfile".to_string()));
 }
 
-fn typed(s: &str) -> Vec<ratatui::crossterm::event::KeyEvent> {
-    s.chars().map(ch).collect()
-}
-
 #[test]
 fn slash_filters_as_you_type_enter_keeps_it_and_esc_clears_it() {
     let mut h = harness(sample, "");
@@ -167,13 +163,13 @@ fn the_key_bar_follows_the_filter_and_settings() {
     let mut h = harness(sample, "");
     let bar = |h: &Harness| h.bar();
     h.keys([ch('/')]);
-    assert_eq!(bar(&h), ["enter keep filter", "esc clear filter"]);
+    assert_eq!(bar(&h), ["Enter keep filter", "Esc clear filter"]);
     h.keys([ch('a'), key(KeyCode::Enter)]);
-    assert!(bar(&h).contains(&"esc clear filter".into()), "a kept filter: esc clears it");
+    assert!(bar(&h).contains(&"Esc clear filter".into()), "a kept filter: esc clears it");
     h.keys([key(KeyCode::Esc)]);
-    assert!(!h.bar_keys().contains(&"esc".into()));
+    assert!(!h.bar_keys().contains(&"Esc".into()));
     h.keys([ch(',')]);
-    assert_eq!(bar(&h), ["enter edit", "esc close"]);
+    assert_eq!(bar(&h), ["Enter edit", "Esc close"]);
     h.keys([key(KeyCode::Enter)]);
-    assert_eq!(bar(&h), ["enter save", "esc cancel"]);
+    assert_eq!(bar(&h), ["Enter save", "Esc cancel"]);
 }

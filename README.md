@@ -8,6 +8,13 @@ Settled design: `.scratch/files-cli/spec.md`; tickets alongside it in `issues/`.
 cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 ```
 
+On another Mac (macOS only; needs Rust, ripgrep for find, and read access to the private `files-cli` and
+`tui-story` repos):
+
+```bash
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/mariusrud/files-cli
+```
+
 `fs` (zsh, `shell/fs.zsh`, sourced from `~/.zshrc`) runs `files` and leaves the shell in the last folder visited.
 
 ## Where things live

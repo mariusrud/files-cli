@@ -5,13 +5,15 @@
 use std::cmp::Ordering;
 use std::time::SystemTime;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
+use tui_story::keys::{Exit, exit};
+use tui_story::ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-use crate::actions::{self, Action};
+use crate::actions::{ACTIONS, Action};
 use crate::app::App;
 use crate::fs::Entry;
-use crate::text::Edit;
+use tui_story::Edit;
+use tui_story::natural;
 
 /// The sort `t` cycles. Folders always come first; ties fall back to natural name order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -74,44 +76,6 @@ fn extension(name: &str) -> String {
     }
 }
 
-/// Natural order, case-insensitive: digit runs compare as numbers, so `file2` comes before
-/// `file10`. Ties fall back to the plain string so the order is total.
-pub fn natural(a: &str, b: &str) -> Ordering {
-    let (x, y) = (a.as_bytes(), b.as_bytes());
-    let (mut i, mut j) = (0, 0);
-    while i < x.len() && j < y.len() {
-        if x[i].is_ascii_digit() && y[j].is_ascii_digit() {
-            let (n, ni) = digits(x, i);
-            let (m, mj) = digits(y, j);
-            // By value: leading zeros dropped, then the longer run is larger, then the digits.
-            let o = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
-            if o != Ordering::Equal {
-                return o;
-            }
-            (i, j) = (ni, mj);
-        } else if x[i].is_ascii() && y[j].is_ascii() {
-            let o = x[i].to_ascii_lowercase().cmp(&y[j].to_ascii_lowercase());
-            if o != Ordering::Equal {
-                return o;
-            }
-            (i, j) = (i + 1, j + 1);
-        } else {
-            // Past ASCII: compare the rest case-insensitively as text.
-            let o = a[i..].to_lowercase().cmp(&b[j..].to_lowercase());
-            return o.then_with(|| a.cmp(b));
-        }
-    }
-    (x.len() - i).cmp(&(y.len() - j)).then_with(|| a.cmp(b))
-}
-
-/// The digit run at `i` without leading zeros, and the index after it.
-fn digits(s: &[u8], i: usize) -> (&[u8], usize) {
-    let end = s[i..].iter().position(|c| !c.is_ascii_digit()).map_or(s.len(), |n| i + n);
-    let run = &s[i..end];
-    let first = run.iter().position(|&c| c != b'0').unwrap_or(run.len());
-    (&run[first..], end)
-}
-
 /// A listing as the columns show it: dotfiles unless `hidden`, sorted.
 pub fn prepare(mut v: Vec<Entry>, sort: Sort, hidden: bool) -> Vec<Entry> {
     if !hidden {
@@ -168,24 +132,26 @@ pub fn matches(name: &str, filter: &str) -> bool {
 impl App {
     /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
     pub(crate) fn filter_key(&mut self, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match exit(ACTIONS, k, true) {
+            Some(Exit::Close) => return self.clear_filter(),
+            Some(Exit::Quit) => {
+                self.quit = true;
+                return;
+            }
+            None => {}
+        }
         match k.code {
-            KeyCode::Esc => self.clear_filter(),
             KeyCode::Enter => self.filtering = false,
             KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
-            _ => match self.filter.key(k) {
-                Edit::Changed => self.refilter(),
-                Edit::Moved => {}
-                Edit::Ignored => {
-                    if ctrl && actions::lookup(k) == Some(Action::Quit) {
-                        self.quit = true;
-                    }
+            _ => {
+                if self.filter.key(k) == Edit::Changed {
+                    self.refilter();
                 }
-            },
+            }
         }
     }
 
-    fn refilter(&mut self) {
+    pub(crate) fn refilter(&mut self) {
         let cwd = self.cwd.clone();
         self.reshow(&cwd);
         self.request_preview();
@@ -211,12 +177,5 @@ mod tests {
         assert_eq!(size(1_000), "1.0 kB");
         assert_eq!(size(1_234_567), "1.2 MB");
         assert_eq!(size(999_999_999), "1.0 GB");
-    }
-
-    #[test]
-    fn natural_order_reads_numbers_as_numbers() {
-        let mut v = ["a10", "a2", "A1", "a02b", "b", "a"];
-        v.sort_by(|a, b| natural(a, b));
-        assert_eq!(v, ["a", "A1", "a2", "a02b", "a10", "b"]);
     }
 }

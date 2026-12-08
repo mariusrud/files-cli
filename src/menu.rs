@@ -1,25 +1,25 @@
-//! Enter's context menu and the key bar's hints. Both follow the keymap contract: Enter is the
-//! right-click menu, each row shows its key and that key works inside the menu; the key bar shows
-//! at most eight keys, only ones that work where you are.
+//! Enter's context menu and the key bar's hints, on `tui-story`'s Enter menu and key bar: Enter is
+//! the right-click menu, each row shows its key and that key works inside the menu; the key bar
+//! shows at most eight keys, only ones that work where you are.
 
 use std::path::PathBuf;
 
-use ratatui::crossterm::event::KeyEvent;
+use tui_story::keybar::{self, Hint};
+use tui_story::menu::{Menu, MenuKey};
+use tui_story::ratatui::crossterm::event::KeyEvent;
 
-use crate::actions::{self, Action, Action::*};
-use crate::app::{App, ListKey, Overlay};
+use crate::actions::{ACTIONS, Action, Action::*};
+use crate::app::{App, Overlay};
 use crate::fs::Cloud;
 
 /// The menu on one item: a row, or the open folder itself when it is empty.
 pub struct MenuView {
     pub target: PathBuf,
-    pub title: String,
-    pub rows: Vec<Action>,
-    pub sel: usize,
+    pub menu: Menu<Action>,
 }
 
 /// Every row an item's menu can hold, in order. A row's label and key are its action's in
-/// `ACTIONS`: its `label` (else its `name`) and its first key; rows without a key are menu-only.
+/// `ACTIONS`: its menu label and its first key; rows without a key are menu-only.
 pub const ITEM_MENU: &[Action] = &[
     Enter,
     OpenDefault,
@@ -38,11 +38,6 @@ pub const ITEM_MENU: &[Action] = &[
     RemoveDownload,
 ];
 
-pub fn label(a: Action) -> &'static str {
-    let d = actions::def_of(a);
-    if d.label.is_empty() { d.name } else { d.label }
-}
-
 impl App {
     /// Enter: the highlighted item's menu, or on an empty folder the folder's own.
     pub(crate) fn open_menu(&mut self) {
@@ -52,7 +47,7 @@ impl App {
         };
         let title = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let cloud = self.cloud(&target);
-        let rows = ITEM_MENU
+        let rows: Vec<Option<Action>> = ITEM_MENU
             .iter()
             .copied()
             .filter(|a| match a {
@@ -64,17 +59,20 @@ impl App {
                 RemoveDownload => cloud == Cloud::Downloaded,
                 _ => true,
             })
+            .map(Some)
             .collect();
-        self.overlay = Some(Overlay::Menu(MenuView { target, title, rows, sel: 0 }));
+        self.overlay = Some(Overlay::Menu(MenuView { target, menu: Menu::new(title, rows) }));
     }
 
     pub(crate) fn menu_key(&mut self, mut m: MenuView, k: KeyEvent) {
-        let last = m.rows.len() - 1;
-        match self.list_key(k, &mut m.sel, last, &[Parent]) {
-            ListKey::Closed => return,
-            ListKey::Other(Menu) => return self.menu_run(&m, m.rows[m.sel]),
-            ListKey::Other(a) if m.rows.contains(&a) => return self.menu_run(&m, a),
-            _ => {}
+        match m.menu.key(ACTIONS, k, |_| true) {
+            MenuKey::Chose(a) => return self.menu_run(&m, a),
+            MenuKey::Close => return,
+            MenuKey::Quit => {
+                self.quit = true;
+                return;
+            }
+            MenuKey::Stay => {}
         }
         self.overlay = Some(Overlay::Menu(m));
     }
@@ -95,90 +93,86 @@ impl App {
         }
     }
 
-    /// The key bar: up to seven keys that work where you are, most useful first, then `? keys`.
-    /// A key an action owns is read from `ACTIONS` (`actions::bar_key`); only a dialog's or a
-    /// text field's own keys are spelled here.
-    pub fn hints(&self) -> Vec<(String, &'static str)> {
-        let k = |a: Action, what: &'static str| (actions::bar_key(a), what);
-        let raw = |key: &str, what: &'static str| (key.to_string(), what);
+    /// The key bar: up to seven keys that work where you are, most useful first, then `? keys`
+    /// (`tui_story::keybar::hints`). A key an action owns is read from `ACTIONS`; only a dialog's or
+    /// a text field's own keys are spelled here.
+    pub fn hints(&self) -> Vec<Hint> {
+        let k = |a: Action, what: &str| keybar::hints(ACTIONS, |x| x == a, &[(a, what)]).remove(0);
+        let raw = Hint::raw;
         match &self.overlay {
             Some(Overlay::Menu(_)) => return vec![k(Menu, "pick"), k(Cancel, "close")],
-            Some(Overlay::Confirm(_)) => return vec![raw("enter", "pick"), raw("←/→", "choose"), raw("esc", "cancel")],
+            Some(Overlay::Confirm(_)) => return vec![raw("Enter", "pick"), raw("←/→", "choose"), raw("Esc", "cancel")],
             Some(Overlay::Conflict(v)) => {
                 let all = if v.to_all { "just this one" } else { "apply to all" };
-                return vec![raw("enter", "pick"), raw("←/→", "choose"), raw("a", all), raw("esc", "skip")];
+                return vec![raw("Enter", "pick"), raw("←/→", "choose"), raw("a", all), raw("Esc", "skip")];
             }
             Some(Overlay::Prompt(v)) => {
-                return vec![
-                    raw("enter", "save"),
-                    raw("esc", if v.title == "Rename" { "cancel" } else { "keep name" }),
-                ];
+                let esc = if v.prompt.title == "Rename" { "cancel" } else { "keep name" };
+                return vec![raw("Enter", "save"), raw("Esc", esc)];
             }
-            Some(Overlay::Help { .. }) => return vec![k(Cancel, "close")],
-            Some(Overlay::Jobs { .. }) => return vec![k(Menu, "cancel job"), k(Cancel, "close")],
+            Some(Overlay::Help(_)) => return vec![k(Cancel, "close")],
+            Some(Overlay::Jobs(_)) => return vec![k(Menu, "cancel job"), k(Cancel, "close")],
             Some(Overlay::Settings(v)) if v.editing.is_some() => {
-                return vec![raw("enter", "save"), raw("esc", "cancel")];
+                return vec![raw("Enter", "save"), raw("Esc", "cancel")];
             }
             Some(Overlay::Settings(_)) => return vec![k(Menu, "edit"), k(Cancel, "close")],
-            Some(Overlay::Find(v)) if v.editing && v.is_path() => return vec![raw("enter", "go"), raw("esc", "close")],
-            Some(Overlay::Find(v)) if v.editing => return vec![raw("enter", "search"), raw("esc", "close")],
+            Some(Overlay::Find(v)) if v.editing && v.is_path() => return vec![raw("Enter", "go"), raw("Esc", "close")],
+            Some(Overlay::Find(v)) if v.editing => return vec![raw("Enter", "search"), raw("Esc", "close")],
             Some(Overlay::Find(v)) => {
                 let mut h = vec![k(Menu, "jump")];
                 if v.mode == crate::find::Mode::Spotlight {
                     h.push(raw("f", "walk this tree"));
                 }
-                h.extend([raw("backspace", "edit"), k(Cancel, "close")]);
+                h.extend([raw("Backspace", "edit"), k(Cancel, "close")]);
                 return h;
             }
-            None if self.filtering => return vec![raw("enter", "keep filter"), raw("esc", "clear filter")],
+            None if self.filtering => return vec![raw("Enter", "keep filter"), raw("Esc", "clear filter")],
             None => {}
         }
-        let mut h = Vec::new();
+        let mut h: Vec<(Action, &str)> = Vec::new();
         let on_dir = self.selected().is_some_and(|e| e.is_dir());
         if on_dir {
-            h.push(k(Enter, "go in"));
+            h.push((Enter, "go in"));
         }
-        h.push(k(Menu, "more"));
+        h.push((Menu, "more"));
         let picked = !self.selection.is_empty();
         if self.clipboard.is_some() {
-            h.push(k(Paste, "paste"));
+            h.push((Paste, "paste"));
             if on_dir {
-                h.push(k(PasteInto, "paste into"));
+                h.push((PasteInto, "paste into"));
             }
         } else if picked {
-            h.push(k(Paste, "move here"));
+            h.push((Paste, "move here"));
         }
         if picked {
-            h.extend([k(Copy, "copy"), k(Cut, "cut")]);
+            h.extend([(Copy, "copy"), (Cut, "cut")]);
         }
         if self.jobs.running().next().is_some() {
-            h.push(k(Jobs, "jobs"));
+            h.push((Jobs, "jobs"));
         }
-        h.push(k(Find, "find"));
+        h.push((Find, "find"));
         if !self.filter.is_empty() {
-            h.push(k(Cancel, "clear filter"));
+            h.push((Cancel, "clear filter"));
         } else if picked || self.clipboard.is_some() {
-            h.push(k(Cancel, "clear"));
+            h.push((Cancel, "clear"));
         }
         if picked {
-            h.push(k(Trash, "trash"));
+            h.push((Trash, "trash"));
         }
         if self.can_go_up() {
-            h.push(k(Parent, "up"));
+            h.push((Parent, "up"));
         }
         if self.has_back() {
-            h.push(k(HistoryBack, "back"));
+            h.push((HistoryBack, "back"));
         }
         if self.has_forward() {
-            h.push(k(HistoryForward, "forward"));
+            h.push((HistoryForward, "forward"));
         }
-        h.extend([k(OpenDefault, "open"), k(Reveal, "reveal")]);
+        h.extend([(OpenDefault, "open"), (Reveal, "reveal")]);
         if self.selected().is_some() {
-            h.push(k(Info, if self.info { "preview" } else { "info" }));
+            h.push((Info, if self.info { "preview" } else { "info" }));
         }
-        h.push(k(Quit, "quit"));
-        h.truncate(7);
-        h.push(k(Help, "keys"));
-        h
+        h.push((Quit, "quit"));
+        keybar::hints(ACTIONS, |_| true, &h)
     }
 }

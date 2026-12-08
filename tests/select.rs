@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use tui_story::ratatui::crossterm::event::KeyCode;
 
 /// The status line, on a screen wide enough for the temp folder's long path.
 fn status(h: &mut Harness) -> String {
@@ -174,7 +174,7 @@ fn a_clash_asks_and_keep_both_is_the_default() {
     let s = h.screen();
     assert!(s.contains("Keep both") && s.contains("Replace") && s.contains("Skip"), "{s}");
     assert!(s.contains("Apply to all"), "{s}");
-    assert_eq!(h.bar_keys(), ["enter", "←/→", "a", "esc"]);
+    assert_eq!(h.bar_keys(), ["Enter", "←/→", "a", "Esc"]);
     h.keys([key(KeyCode::Enter)]); // Keep both
     h.until("the second clash", |h| h.screen().contains("same.txt is already in"));
     h.keys([key(KeyCode::Right), key(KeyCode::Right), key(KeyCode::Enter)]).settle(); // Skip
@@ -244,10 +244,10 @@ fn the_key_bar_offers_the_clipboard_keys_when_they_work() {
     let mut h = harness(sample, "");
     let bar = |h: &Harness| h.bar_keys();
     let has = |b: &[String], k: &str| b.iter().any(|x| x == k);
-    assert!(!has(&bar(&h), "v") && !has(&bar(&h), "esc"), "nothing to paste: {:?}", bar(&h));
+    assert!(!has(&bar(&h), "v") && !has(&bar(&h), "Esc"), "nothing to paste: {:?}", bar(&h));
     h.keys([ch(' ')]);
     let b = bar(&h);
-    assert!(has(&b, "c") && has(&b, "x") && has(&b, "v") && has(&b, "esc"), "{b:?}");
+    assert!(has(&b, "c") && has(&b, "x") && has(&b, "v") && has(&b, "Esc"), "{b:?}");
     h.keys([ch('c')]);
     let b = bar(&h);
     assert!(has(&b, "v") && has(&b, "V") && !has(&b, "x"), "{b:?}");
@@ -255,7 +255,7 @@ fn the_key_bar_offers_the_clipboard_keys_when_they_work() {
     h.keys([ch('G')]);
     assert!(!has(&bar(&h), "V"), "V needs a highlighted folder");
     h.keys([ch('T')]);
-    assert_eq!(bar(&h), ["enter", "esc"]);
+    assert_eq!(bar(&h), ["Enter", "Esc"]);
 }
 
 #[test]

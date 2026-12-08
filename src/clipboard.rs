@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::app::App;
 use crate::jobs::Job;
-use crate::state::tilde;
+use tui_story::paths;
 
 pub struct Clip {
     pub cut: bool,
@@ -46,7 +46,7 @@ impl App {
         };
         if let Some(bad) = items.iter().find(|i| dest.starts_with(i)) {
             let name = bad.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.message = Some(format!("Can't put {name} inside itself"));
+            self.status.error(format!("Can't put {name} inside itself"));
             return;
         }
         if from_clipboard && moving {
@@ -58,17 +58,20 @@ impl App {
         self.jobs.start(if moving { Job::Move { items, dest } } else { Job::Copy { items, dest } });
     }
 
-    /// `C`: the paths (`~` for home) of the selection, else the highlighted row, onto the macOS
-    /// pasteboard, one per line.
+    /// `C`: the paths of the selection, else the highlighted row, onto the macOS pasteboard as
+    /// `tui_story::paths::write` puts them (one per line, `~` for home).
     pub(crate) fn copy_path(&mut self) {
         let items = self.targets();
         self.copy_paths(if items.is_empty() { vec![self.cwd.clone()] } else { items });
     }
 
     pub(crate) fn copy_paths(&mut self, items: Vec<PathBuf>) {
-        let text = items.iter().map(|p| tilde(p)).collect::<Vec<_>>().join("\n");
-        self.message =
-            Some(if items.len() == 1 { format!("Copied {text}") } else { format!("Copied {} paths", items.len()) });
+        let text = paths::write(&items, &paths::home());
+        self.status.info(if items.len() == 1 {
+            format!("Copied {text}")
+        } else {
+            format!("Copied {} paths", items.len())
+        });
         // `pbcopy` can wait on the pasteboard: a job, so the keys keep answering.
         self.jobs.start(Job::Pasteboard { text });
     }

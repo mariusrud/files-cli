@@ -8,8 +8,8 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use tui_story::ratatui::style::{Color, Modifier, Style};
+use tui_story::ratatui::text::{Line, Span};
 use two_face::re_exports::syntect::easy::HighlightLines;
 use two_face::re_exports::syntect::highlighting::{self, FontStyle, Theme};
 use two_face::re_exports::syntect::parsing::{SyntaxReference, SyntaxSet};

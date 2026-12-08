@@ -1,9 +1,14 @@
 [package]
 name = "files"
-version = "0.1.2"
+version = "0.1.5"
 edition = "2024"
 
 [dependencies]
+# The shared toolkit, and through it the one ratatui and crossterm (ADR 2026-12-07_tui-story-shared-crate).
+# Named by its GitHub tag so a clone builds anywhere; on the author's Mac, ~/.cargo/config.toml patches it to the
+# local checkout. A new tui-story tag is picked up by bumping `tag` here. Commit Cargo.lock with tui-story's
+# `source = "git+…"` line; the patch drops it locally, and that drop is never committed.
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.2" }
 anyhow = "1"
 chrono = "0.4.45"
 clap = { version = "4", features = ["derive"] }
@@ -11,7 +16,6 @@ libc = "0.2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", features = ["UTType"] }
-ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -22,4 +26,5 @@ ignore = "0.4"
 notify = "9"
 
 [dev-dependencies]
+tui-story = { git = "https://github.com/mariusrud/tui-story", tag = "v0.1.2", features = ["testing"] }
 tempfile = "3"
