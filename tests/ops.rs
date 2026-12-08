@@ -91,8 +91,8 @@ fn rename_edits_inside_the_name_with_option_and_cmd_arrows() {
     let cmd = |c| KeyEvent::new(c, KeyModifiers::SUPER);
     let mut h = harness(|r| tree(r, &["2026-11-27_GigLive_Reel3_v2.mp4"]), "");
     h.keys([ch('r')]);
-    // Underscores join a word, as in a Mac field: Option-Left twice lands before
-    // "27_GigLive_Reel3_v2", Option-Right after it; three Lefts back, fix the 3 to a 4.
+    // Every non-letter parts words (tui-story's rule): Option-Left twice lands before "v2",
+    // Option-Right after it; three Lefts back to after "Reel3", fix the 3 to a 4.
     let (l, left) = (alt(KeyCode::Left), key(KeyCode::Left));
     h.keys([l, l, alt(KeyCode::Right), left, left, left, key(KeyCode::Backspace), ch('4')]);
     // Cmd-Left, then type in front of the date.
