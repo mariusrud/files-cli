@@ -1,12 +1,15 @@
 //! What a folder's listing shows: which rows (hidden files, the `/` filter) in which order (the
-//! sort), and the extra field the sort brings to the current column. Pure functions over `Entry`:
-//! the listing thread and `App` call them, tests reach them through keys.
+//! sort), and the extra field the sort brings to the current column. Pure functions over `Entry`,
+//! which the listing thread and `App` call, and the keys that type the filter.
 
 use std::cmp::Ordering;
 use std::time::SystemTime;
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::{self, Action};
+use crate::app::App;
 use crate::fs::Entry;
 
 /// The sort `t` cycles. Folders always come first; ties fall back to natural name order.
@@ -155,6 +158,47 @@ pub fn date(t: SystemTime) -> String {
 /// The `/` filter: a case-insensitive substring of the name.
 pub fn matches(name: &str, filter: &str) -> bool {
     filter.is_empty() || name.to_lowercase().contains(&filter.to_lowercase())
+}
+
+impl App {
+    /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
+    pub(crate) fn filter_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.clear_filter(),
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
+            KeyCode::Backspace => {
+                self.filter.pop();
+                self.refilter();
+            }
+            KeyCode::Char(_) if ctrl => {
+                if actions::lookup(k) == Some(Action::Quit) {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                self.filter.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+    }
+
+    fn refilter(&mut self) {
+        let cwd = self.cwd.clone();
+        self.reshow(&cwd);
+        self.request_preview();
+    }
+
+    /// Drops the filter (and leaves typing it), showing the whole open folder again.
+    pub(crate) fn clear_filter(&mut self) {
+        self.filtering = false;
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.refilter();
+        }
+    }
 }
 
 #[cfg(test)]

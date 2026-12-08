@@ -14,14 +14,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::actions;
-use crate::app::{App, Listing, Overlay, SettingsView};
+use crate::app::{App, Listing, Overlay};
 use crate::find;
 use crate::fs::{Cloud, Entry, Kind, ListError};
 use crate::listing;
 use crate::menu::{self, MenuView};
 use crate::ops::{self, ConfirmView, ConflictView, PromptView};
 use crate::preview::{Body, Look, size_label};
-use crate::settings;
+use crate::settings::{self, SettingsView};
 use crate::state::tilde;
 
 pub const PARENT_MIN_WIDTH: u16 = 100;

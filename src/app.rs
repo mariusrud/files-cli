@@ -1,6 +1,7 @@
 //! App state and key handling, independent of the terminal so tests drive it with keys and read
 //! the screen (`tests/common`). Drawing lives in `ui.rs`, the terminal loop in `tui.rs`, the Enter
-//! menu and the key bar in `menu.rs`, the keys in `actions.rs`.
+//! menu and the key bar in `menu.rs`, the settings page's keys in `settings.rs`, the filter's in
+//! `listing.rs`, the keys themselves in `actions.rs`.
 //!
 //! Listing never runs on the UI thread: `request` hands a folder to a thread, which lists, hides
 //! and sorts it, and `poll` takes the result. Until a folder's first listing lands its column says
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action};
 use crate::clipboard::Clip;
@@ -29,7 +30,7 @@ use crate::menu::MenuView;
 use crate::ops::{ConfirmView, ConflictView, PromptView, Question};
 use crate::preview::{self, Look};
 use crate::selection::Selection;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, SettingsView};
 use crate::state::{State, tilde};
 
 pub enum Listing {
@@ -57,16 +58,11 @@ pub enum Overlay {
     Conflict(ConflictView),
 }
 
-/// A folder's entries as read, and as shown with the sort and hidden setting the thread saw.
-/// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
-pub struct SettingsView {
-    pub sel: usize,
-    pub editing: Option<String>,
-}
-
+/// A listing thread's result: the folder, and its entries as read and as shown.
 type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
 /// Entries as read; `true` once `Fs::stat` has filled their size and date.
 type Raw = (bool, Vec<Entry>);
+/// Entries as shown, with the sort and hidden setting the listing thread saw.
 type Shown = (Sort, bool, Vec<Entry>);
 
 /// What a key did to a list overlay (`App::list_key`).
@@ -113,9 +109,6 @@ pub struct App {
     /// (`$TMPDIR`, a busy Downloads) is listed at most half the time.
     started: HashMap<PathBuf, Instant>,
     due: HashMap<PathBuf, Instant>,
-    /// Looks and folder sizes in flight whose path changed meanwhile: dropped when they land.
-    stale_looks: HashSet<PathBuf>,
-    stale_sizes: HashSet<PathBuf>,
     /// The watch on the visible folders; the folders it was last pointed at, and those it says
     /// it covers.
     watch: Option<Box<dyn Watch>>,
@@ -147,10 +140,9 @@ pub struct App {
     rx: Receiver<Done>,
     /// `i`: the preview column shows info instead.
     pub info: bool,
-    looks: HashMap<PathBuf, Look>,
-    looking: HashSet<PathBuf>,
-    sizes: HashMap<PathBuf, u64>,
-    sizing: HashSet<PathBuf>,
+    /// The items' looks and the folders' sizes, fetched off the UI thread.
+    looks: Cache<Look>,
+    sizes: Cache<u64>,
     /// Downloads and remove-downloads running.
     fetching: usize,
     /// The latest find (`App::search`): its number, its stop flag, and whether it is running.
@@ -195,8 +187,6 @@ impl App {
             stale: HashSet::new(),
             started: HashMap::new(),
             due: HashMap::new(),
-            stale_looks: HashSet::new(),
-            stale_sizes: HashSet::new(),
             watch: None,
             watched: vec![],
             live: vec![],
@@ -219,10 +209,8 @@ impl App {
             tx,
             rx,
             info: false,
-            looks: HashMap::new(),
-            looking: HashSet::new(),
-            sizes: HashMap::new(),
-            sizing: HashSet::new(),
+            looks: Cache::default(),
+            sizes: Cache::default(),
             fetching: 0,
             search_gen: 0,
             search_stop: Arc::new(AtomicBool::new(false)),
@@ -323,19 +311,13 @@ impl App {
         match d {
             Done::Listed(l) => self.accept(l),
             Done::Looked(p, look) => {
-                self.looking.remove(&p);
-                if self.stale_looks.remove(&p) {
+                if !self.looks.land(p, look) {
                     self.request_preview();
-                } else {
-                    self.looks.insert(p, look);
                 }
             }
             Done::Sized(p, n) => {
-                self.sizing.remove(&p);
-                if self.stale_sizes.remove(&p) {
+                if !self.sizes.land(p, n) {
                     self.request_preview();
-                } else {
-                    self.sizes.insert(p, n);
                 }
             }
             Done::Found(n, found) if n == self.search_gen => {
@@ -350,7 +332,7 @@ impl App {
             Done::Fetched(p, said) => {
                 self.fetching -= 1;
                 self.message = Some(said);
-                self.looks.remove(&p);
+                self.looks.forget(&p);
                 if let Some(dir) = p.parent() {
                     self.request(dir);
                 }
@@ -397,12 +379,8 @@ impl App {
     /// and the sizes of the folders holding them are dropped.
     fn changed(&mut self, paths: &[PathBuf]) {
         for p in paths {
-            self.looks.remove(p);
-            if self.looking.contains(p) {
-                self.stale_looks.insert(p.clone());
-            }
-            self.sizes.retain(|d, _| !p.starts_with(d));
-            self.stale_sizes.extend(self.sizing.iter().filter(|d| p.starts_with(d)).cloned());
+            self.looks.drop_where(|q| q == p);
+            self.sizes.drop_where(|d| p.starts_with(d));
             for dir in [Some(p.as_path()), p.parent()].into_iter().flatten() {
                 if self.watched.iter().any(|w| w == dir) {
                     self.list_again(dir);
@@ -423,10 +401,8 @@ impl App {
         let dirs: Vec<PathBuf> = now.iter().filter(|d| !self.live.contains(d)).cloned().collect();
         self.live = now;
         let within = |p: &Path| dirs.iter().any(|d| p == d || p.parent() == Some(d));
-        self.looks.retain(|p, _| !within(p));
-        self.sizes.retain(|p, _| !within(p));
-        self.stale_looks.extend(self.looking.iter().filter(|p| within(p)).cloned());
-        self.stale_sizes.extend(self.sizing.iter().filter(|p| within(p)).cloned());
+        self.looks.drop_where(within);
+        self.sizes.drop_where(within);
         for d in &dirs {
             self.list_again(d);
         }
@@ -435,10 +411,8 @@ impl App {
 
     /// `R`: lists every visible folder again, and looks at the highlighted item afresh.
     fn refresh(&mut self) {
-        self.looks.clear();
-        self.sizes.clear();
-        self.stale_looks.extend(self.looking.iter().cloned());
-        self.stale_sizes.extend(self.sizing.iter().cloned());
+        self.looks.drop_where(|_| true);
+        self.sizes.drop_where(|_| true);
         for d in self.visible() {
             self.due.remove(&d);
             self.list_again(&d);
@@ -475,7 +449,7 @@ impl App {
 
     /// Drops an item's cached look, so it is looked at afresh.
     pub(crate) fn forget_look(&mut self, p: &Path) {
-        self.looks.remove(p);
+        self.looks.forget(p);
         self.request_preview();
     }
 
@@ -514,8 +488,8 @@ impl App {
     /// keys (`wait_jobs` waits for them too).
     fn busy(&self) -> bool {
         !(self.in_flight.is_empty()
-            && self.looking.is_empty()
-            && self.sizing.is_empty()
+            && self.looks.in_flight.is_empty()
+            && self.sizes.in_flight.is_empty()
             && self.fetching == 0
             && !self.searching)
     }
@@ -543,8 +517,8 @@ impl App {
                     "still waiting for {what} after 10 s: listing {:?}, looking at {:?}, sizing {:?}, \
                      {} downloads, find running {}, jobs idle {}",
                     self.in_flight,
-                    self.looking,
-                    self.sizing,
+                    self.looks.in_flight,
+                    self.sizes.in_flight,
                     self.fetching,
                     self.searching,
                     self.jobs.idle()
@@ -574,7 +548,7 @@ impl App {
 
     /// Re-applies the sort, hidden files and the filter to a folder already read. Runs on the UI
     /// thread, but only on a key that changes them: a sort, not a listing.
-    fn reshow(&mut self, dir: &Path) {
+    pub(crate) fn reshow(&mut self, dir: &Path) {
         let Some((_, raw)) = self.raw.get(dir) else { return };
         let mut v = listing::prepare(raw.clone(), self.state.sort, self.state.show_hidden);
         if self.filtered(dir) {
@@ -661,25 +635,21 @@ impl App {
 
     /// The highlighted item's preview: a folder's listing, a file's look (metadata and first
     /// lines), and in info a folder's size. Each is fetched once, off the UI thread.
-    fn request_preview(&mut self) {
+    pub(crate) fn request_preview(&mut self) {
         if let Some(d) = self.preview_dir()
             && !self.listings.contains_key(&d)
         {
             self.request(&d);
         }
         let Some(p) = self.selected_path() else { return };
-        if !self.looks.contains_key(&p) && self.looking.insert(p.clone()) {
+        if self.looks.start(&p) {
             let (fs, tx, p) = (self.fs.clone(), self.tx.clone(), p.clone());
             std::thread::spawn(move || {
                 let look = preview::look(fs.as_ref(), &p);
                 let _ = tx.send(Done::Looked(p, look));
             });
         }
-        if self.info
-            && self.selected().is_some_and(|e| e.is_dir() && !e.dataless)
-            && !self.sizes.contains_key(&p)
-            && self.sizing.insert(p.clone())
-        {
+        if self.info && self.selected().is_some_and(|e| e.is_dir() && !e.dataless) && self.sizes.start(&p) {
             let (fs, tx) = (self.fs.clone(), self.tx.clone());
             std::thread::spawn(move || {
                 let n = fs.dir_size(&p);
@@ -922,84 +892,6 @@ impl App {
         }
     }
 
-    /// The settings page: `j`/`k` pick a favorite, Enter edits it (Enter saves, Esc cancels,
-    /// Ctrl-U clears the field), Esc or `,` closes. A change is saved at once.
-    fn settings_key(&mut self, mut v: SettingsView, k: KeyEvent) {
-        if let Some(buf) = &mut v.editing {
-            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-            match k.code {
-                KeyCode::Esc => v.editing = None,
-                KeyCode::Enter => {
-                    let value = v.editing.take().unwrap_or_default();
-                    self.settings.set_favorite(v.sel + 1, &value);
-                    self.message = Some(match self.settings.save_to(&self.settings_path) {
-                        Ok(()) => "Saved".into(),
-                        Err(e) => format!("Saving settings: {e:#}"),
-                    });
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                }
-                KeyCode::Char('u') if ctrl => buf.clear(),
-                KeyCode::Char('c' | 'q') if ctrl => {
-                    self.quit = true;
-                    return;
-                }
-                KeyCode::Char(c) if !ctrl => buf.push(c),
-                _ => {}
-            }
-            self.overlay = Some(Overlay::Settings(v));
-            return;
-        }
-        match self.list_key(k, &mut v.sel, settings::FAVORITES - 1, &[Action::Settings, Action::Parent]) {
-            ListKey::Closed => return,
-            ListKey::Other(Action::Menu | Action::Enter) => {
-                v.editing = Some(self.settings.favorite(v.sel + 1).to_string())
-            }
-            _ => {}
-        }
-        self.overlay = Some(Overlay::Settings(v));
-    }
-
-    /// Keys while the `/` filter is typed: text edits it, Enter keeps it, Esc clears it.
-    fn filter_key(&mut self, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Esc => self.clear_filter(),
-            KeyCode::Enter => self.filtering = false,
-            KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
-            KeyCode::Backspace => {
-                self.filter.pop();
-                self.refilter();
-            }
-            KeyCode::Char(_) if ctrl => {
-                if actions::lookup(k) == Some(Action::Quit) {
-                    self.quit = true;
-                }
-            }
-            KeyCode::Char(c) => {
-                self.filter.push(c);
-                self.refilter();
-            }
-            _ => {}
-        }
-    }
-
-    fn refilter(&mut self) {
-        let cwd = self.cwd.clone();
-        self.reshow(&cwd);
-        self.request_preview();
-    }
-
-    /// Drops the filter (and leaves typing it), showing the whole open folder again.
-    fn clear_filter(&mut self) {
-        self.filtering = false;
-        if !self.filter.is_empty() {
-            self.filter.clear();
-            self.refilter();
-        }
-    }
-
     /// The keys every list overlay shares: Esc (and the overlay's own `closes`) closes it, Quit
     /// quits, and Up, Down, Top and Bottom move `sel` within `0..=last`.
     pub(crate) fn list_key(&mut self, k: KeyEvent, sel: &mut usize, last: usize, closes: &[Action]) -> ListKey {
@@ -1139,5 +1031,52 @@ impl App {
             Ok(()) => done,
             Err(e) => format!("{name}: {e:#}"),
         });
+    }
+}
+
+/// Results fetched off the UI thread, by path: those landed, those in flight, and those in flight
+/// whose path changed meanwhile, dropped when they land.
+struct Cache<T> {
+    done: HashMap<PathBuf, T>,
+    in_flight: HashSet<PathBuf>,
+    stale: HashSet<PathBuf>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Cache { done: HashMap::new(), in_flight: HashSet::new(), stale: HashSet::new() }
+    }
+}
+
+impl<T> Cache<T> {
+    fn get(&self, p: &Path) -> Option<&T> {
+        self.done.get(p)
+    }
+
+    /// Whether to fetch `p`: neither landed nor in flight. It counts as in flight from here.
+    fn start(&mut self, p: &Path) -> bool {
+        !self.done.contains_key(p) && self.in_flight.insert(p.to_path_buf())
+    }
+
+    /// A fetch landed: kept, unless its path changed meanwhile (false: fetch it again).
+    fn land(&mut self, p: PathBuf, v: T) -> bool {
+        self.in_flight.remove(&p);
+        if self.stale.remove(&p) {
+            return false;
+        }
+        self.done.insert(p, v);
+        true
+    }
+
+    /// Drops the landed result for `p`.
+    fn forget(&mut self, p: &Path) {
+        self.done.remove(p);
+    }
+
+    /// The paths `changed` picks changed: their landed results go, and those in flight are
+    /// dropped when they land.
+    fn drop_where(&mut self, changed: impl Fn(&Path) -> bool) {
+        self.done.retain(|p, _| !changed(p));
+        self.stale.extend(self.in_flight.iter().filter(|p| changed(p)).cloned());
     }
 }
