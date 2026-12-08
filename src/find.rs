@@ -100,6 +100,7 @@ impl App {
                 }
                 _ => {
                     v.query.key(k);
+                    self.copy_from(&mut v.query);
                 }
             }
             self.overlay = Some(Overlay::Find(v));

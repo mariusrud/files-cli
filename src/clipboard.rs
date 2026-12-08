@@ -76,6 +76,13 @@ impl App {
         self.jobs.start(Job::Pasteboard { text });
     }
 
+    /// Cmd-C or Cmd-X in a text field: what it copied onto the macOS pasteboard, as a job.
+    pub(crate) fn copy_from(&mut self, field: &mut tui_story::Field) {
+        if let Some(text) = field.take_copied() {
+            self.jobs.start(Job::Pasteboard { text });
+        }
+    }
+
     /// What the status line says the clipboard holds: "2 copied", "1 cut".
     pub fn clipboard_status(&self) -> Option<String> {
         self.clipboard.as_ref().map(|c| format!("{} {}", c.items.len(), if c.cut { "cut" } else { "copied" }))

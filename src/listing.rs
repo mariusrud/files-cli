@@ -144,7 +144,11 @@ impl App {
             KeyCode::Enter => self.filtering = false,
             KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
             _ => {
-                if self.filter.key(k) == Edit::Changed {
+                let edit = self.filter.key(k);
+                let mut filter = std::mem::take(&mut self.filter);
+                self.copy_from(&mut filter);
+                self.filter = filter;
+                if edit == Edit::Changed {
                     self.refilter();
                 }
             }

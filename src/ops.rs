@@ -194,7 +194,7 @@ impl App {
                 return;
             }
             PromptKey::Submit if self.rename_to(&v) => return,
-            PromptKey::Submit | PromptKey::Stay => {}
+            PromptKey::Submit | PromptKey::Stay => self.copy_from(&mut v.prompt.field),
         }
         self.overlay = Some(Overlay::Prompt(v));
     }

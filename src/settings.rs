@@ -159,6 +159,7 @@ impl App {
                 }
                 None => {
                     field.key(k);
+                    self.copy_from(field);
                 }
             }
             self.overlay = Some(Overlay::Settings(v));

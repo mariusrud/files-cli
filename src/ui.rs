@@ -393,7 +393,14 @@ fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect, theme: 
         let (text, style, at) = match (&v.editing, sel) {
             (Some(buf), true) => {
                 let view = buf.view(room);
-                (format!("{lead}{}", view.text), Style::new(), lead.width() + view.cursor)
+                let mut spans = vec![Span::raw(lead.clone())];
+                spans.extend(tui_story::draw::field_spans(&view, Style::new(), theme));
+                cursor = Some(Position::new(
+                    inner.x + (lead.width() + view.cursor).min(inner.width as usize) as u16,
+                    inner.y + lines.len() as u16,
+                ));
+                lines.push(Line::from(spans));
+                continue;
             }
             _ => {
                 let (mark, value, style) = match app.settings.favorite(n) {

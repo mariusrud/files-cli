@@ -173,3 +173,20 @@ fn the_key_bar_follows_the_filter_and_settings() {
     h.keys([key(KeyCode::Enter)]);
     assert_eq!(bar(&h), ["Enter save", "Esc cancel"]);
 }
+
+#[test]
+fn a_favorite_being_edited_shows_its_selection_and_cmd_c_copies_it() {
+    use tui_story::testing::{KeyModifiers, with};
+    let mut h = harness(sample, "");
+    let beta = h.path("beta");
+    set_favorite(&mut h, 2, &beta);
+    h.keys([ch(','), ch('j'), key(KeyCode::Enter)]);
+    h.keys([with(KeyCode::Left, KeyModifiers::SUPER | KeyModifiers::SHIFT)]);
+    let s = h.drawn(120, 24);
+    let at = s.find(" 2  ").expect("the favorite's row");
+    let first = tui_story::ratatui::layout::Position::new(at.x + 4, at.y);
+    assert_eq!(s.buf[first].bg, Color::DarkGray, "the selection shows");
+    h.keys([cmd(KeyCode::Char('c'))]).settle();
+    assert_eq!(h.host(), vec![format!("pasteboard:{beta}")]);
+    assert!(h.app.overlay.is_some(), "still editing");
+}
