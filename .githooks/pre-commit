@@ -1,0 +1,6 @@
+#!/bin/sh
+# Format and lint gate before every commit. Tests stay with the agent's TDD loop and the done check.
+# Wired by `git config core.hooksPath .githooks` (docs/agents/landing.md).
+PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cargo fmt --check || { echo "pre-commit: run cargo fmt" >&2; exit 1; }
+cargo clippy --all-targets --quiet -- -D warnings || { echo "pre-commit: fix clippy warnings" >&2; exit 1; }
