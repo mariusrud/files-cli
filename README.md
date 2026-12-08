@@ -14,19 +14,19 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
 
 - `src/fs.rs`: `Fs`, the one seam between the app and the Mac (disk, open, reveal, the FSEvents watch…), and
   `LocalFs`.
-- `src/actions.rs`: `ACTIONS`, the single table behind key bindings and help. `src/menu.rs`: the Enter menu and
-  the key bar (`App::hints`).
+- `src/actions.rs`: `ACTIONS`, the single table behind key bindings, help, the menu's labels and the key bar's
+  keys. `src/menu.rs`: the Enter menu and the key bar (`App::hints`).
 - `src/jobs.rs`: `Jobs`, background copies, moves and trashing, reached only through its channels; every name
   clash goes through `Worker::on_conflict` to the app's conflict dialog. `src/selection.rs`: the selection, by path.
 - `src/ops.rs`: rename, new folder and file, `D` and `e`, and the dialogs (name prompt, Trash confirm, conflict).
   `src/clipboard.rs`: the app's clipboard, paste and `C`.
 - `src/app.rs` (state, keys, listing off the UI thread), `src/ui.rs` (drawing), `src/tui.rs` (terminal loop).
 - `src/listing.rs`: what a listing shows: natural order, the sorts `t` cycles and their field, hidden files, the
-  `/` filter's match.
+  `/` filter's match and keys.
 - `src/preview.rs`: a file's preview (coloured first lines, or kind and size); `ui.rs::draw_info` is `i`.
 - `src/find.rs`: `f` (Spotlight, then a walk of the tree), the typed-path jump, `F` (ripgrep); its overlay's keys.
-- `src/state.rs`: runtime state (`~/.local/state/files/`: last folder, sort, hidden, key bar).
-  `src/settings.rs`: the settings page's choices (`~/.config/files/settings.toml`: favorites).
+- `src/state.rs`: runtime state (last folder, sort, hidden, key bar), kept where `State::path` says.
+  `src/settings.rs`: the settings page's choices (favorites) and its keys, kept where `Settings::path` says.
 - `src/main.rs`: the command line (`files [path]`, `--cwd-file` for `fs`).
 
 ## Invariants
@@ -43,9 +43,10 @@ cargo build --release && install -m 755 target/release/files ~/.local/bin/files
   that record, so tests never open apps (`tests/common/mod.rs`).
 - Nothing is deleted permanently: the user's items go to the Trash, with Put Back
   (`docs/adr/2026-12-07_trash-through-the-system-call.md`; `tests/smoke.rs`). A Replace trashes the old item only
-  once the new one is complete.
-- Cloud placeholders are never read: `docs/adr/2026-12-07_cloud-placeholders-never-read.md`;
-  `tests/preview.rs::a_cloud_placeholder_is_never_read`. Content search refuses to run without the I/O guard
+  once the new one is complete (`tests/jobs.rs::a_replace_trashes_the_old_item_only_once_the_new_one_is_complete`).
+- Cloud placeholders are never read, nor online-only folders listed:
+  `docs/adr/2026-12-07_cloud-placeholders-never-read.md`; `tests/preview.rs::a_cloud_placeholder_is_never_read`,
+  `::a_cloud_only_folder_is_never_listed`. Content search refuses to run without the I/O guard
   (`find::rg`; `tests/grep_guard.rs`).
 - Terminal-native: 16 ANSI colours, no painted background, no Nerd Font icons, the real cursor on the
   highlighted row (`ui.rs` header).

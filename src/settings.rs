@@ -1,5 +1,5 @@
-//! Settings: the choices made on the settings page (`,`), kept in `~/.config/files/settings.toml`
-//! (`FILES_CONFIG_DIR` overrides) and saved the moment they change. Runtime state (the sort,
+//! Settings: the choices made on the settings page (`,`), kept where `Settings::path` says and
+//! saved the moment they change. Runtime state (the sort,
 //! hidden files, the key bar) lives apart, in `state.rs`. Today the page holds the favorites.
 
 use std::path::{Path, PathBuf};
