@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::KeyEvent;
 
 use crate::actions::{self, Action, Action::*};
-use crate::app::{App, Overlay};
+use crate::app::{App, ListKey, Overlay};
 use crate::fs::Cloud;
 
 /// The menu on one item: a row, or the open folder itself when it is empty.
@@ -69,18 +69,11 @@ impl App {
     }
 
     pub(crate) fn menu_key(&mut self, mut m: MenuView, k: KeyEvent) {
-        match actions::lookup(k) {
-            Some(Cancel | Parent) => return,
-            Some(Quit) => {
-                self.quit = true;
-                return;
-            }
-            Some(Up) => m.sel = m.sel.saturating_sub(1),
-            Some(Down) => m.sel = (m.sel + 1).min(m.rows.len() - 1),
-            Some(Top) => m.sel = 0,
-            Some(Bottom) => m.sel = m.rows.len() - 1,
-            Some(Menu) => return self.menu_run(&m, m.rows[m.sel]),
-            Some(a) if m.rows.contains(&a) => return self.menu_run(&m, a),
+        let last = m.rows.len() - 1;
+        match self.list_key(k, &mut m.sel, last, &[Parent]) {
+            ListKey::Closed => return,
+            ListKey::Other(Menu) => return self.menu_run(&m, m.rows[m.sel]),
+            ListKey::Other(a) if m.rows.contains(&a) => return self.menu_run(&m, a),
             _ => {}
         }
         self.overlay = Some(Overlay::Menu(m));

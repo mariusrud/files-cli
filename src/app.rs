@@ -69,6 +69,16 @@ type Listed = (PathBuf, Result<(Raw, Shown), ListError>);
 type Raw = (bool, Vec<Entry>);
 type Shown = (Sort, bool, Vec<Entry>);
 
+/// What a key did to a list overlay (`App::list_key`).
+pub(crate) enum ListKey {
+    /// Closed it, or quit.
+    Closed,
+    /// Moved its highlight, or nothing.
+    Moved,
+    /// Not a list key: the overlay's own action, if any.
+    Other(Action),
+}
+
 /// What the background threads send back.
 enum Done {
     Listed(Listed),
@@ -941,18 +951,11 @@ impl App {
             self.overlay = Some(Overlay::Settings(v));
             return;
         }
-        let last = settings::FAVORITES - 1;
-        match actions::lookup(k) {
-            Some(Action::Cancel | Action::Settings | Action::Parent) => return,
-            Some(Action::Quit) => {
-                self.quit = true;
-                return;
+        match self.list_key(k, &mut v.sel, settings::FAVORITES - 1, &[Action::Settings, Action::Parent]) {
+            ListKey::Closed => return,
+            ListKey::Other(Action::Menu | Action::Enter) => {
+                v.editing = Some(self.settings.favorite(v.sel + 1).to_string())
             }
-            Some(Action::Up) => v.sel = v.sel.saturating_sub(1),
-            Some(Action::Down) => v.sel = (v.sel + 1).min(last),
-            Some(Action::Top) => v.sel = 0,
-            Some(Action::Bottom) => v.sel = last,
-            Some(Action::Menu | Action::Enter) => v.editing = Some(self.settings.favorite(v.sel + 1).to_string()),
             _ => {}
         }
         self.overlay = Some(Overlay::Settings(v));
@@ -997,20 +1000,41 @@ impl App {
         }
     }
 
-    fn help_key(&mut self, scroll: usize, k: KeyEvent) {
-        let max = actions::help_lines().len().saturating_sub(1);
-        let scroll = match actions::lookup(k) {
-            Some(Action::Help | Action::Cancel) => return,
+    /// The keys every list overlay shares: Esc (and the overlay's own `closes`) closes it, Quit
+    /// quits, and Up, Down, Top and Bottom move `sel` within `0..=last`.
+    pub(crate) fn list_key(&mut self, k: KeyEvent, sel: &mut usize, last: usize, closes: &[Action]) -> ListKey {
+        match actions::lookup(k) {
             Some(Action::Quit) => {
                 self.quit = true;
-                return;
+                ListKey::Closed
             }
-            Some(Action::Down) => (scroll + 1).min(max),
-            Some(Action::Up) => scroll.saturating_sub(1),
-            Some(Action::Top) => 0,
-            Some(Action::Bottom) => max,
-            _ => scroll,
-        };
+            Some(a) if a == Action::Cancel || closes.contains(&a) => ListKey::Closed,
+            Some(Action::Up) => {
+                *sel = sel.saturating_sub(1);
+                ListKey::Moved
+            }
+            Some(Action::Down) => {
+                *sel = (*sel + 1).min(last);
+                ListKey::Moved
+            }
+            Some(Action::Top) => {
+                *sel = 0;
+                ListKey::Moved
+            }
+            Some(Action::Bottom) => {
+                *sel = last;
+                ListKey::Moved
+            }
+            Some(a) => ListKey::Other(a),
+            None => ListKey::Moved,
+        }
+    }
+
+    fn help_key(&mut self, mut scroll: usize, k: KeyEvent) {
+        let last = actions::help_lines().len().saturating_sub(1);
+        if let ListKey::Closed = self.list_key(k, &mut scroll, last, &[Action::Help]) {
+            return;
+        }
         self.overlay = Some(Overlay::Help { scroll });
     }
 
@@ -1083,26 +1107,20 @@ impl App {
         }
     }
 
-    fn jobs_key(&mut self, sel: usize, k: KeyEvent) {
+    fn jobs_key(&mut self, mut sel: usize, k: KeyEvent) {
         let ids: Vec<_> = self.jobs.running().map(|j| j.id).collect();
-        let max = ids.len().saturating_sub(1);
-        let sel = match actions::lookup(k) {
-            Some(Action::Jobs | Action::Cancel | Action::Parent) => return,
-            Some(Action::Quit) => {
-                self.quit = true;
-                return;
-            }
-            Some(Action::Menu) => {
-                if let Some(id) = ids.get(sel.min(max)) {
+        let last = ids.len().saturating_sub(1);
+        match self.list_key(k, &mut sel, last, &[Action::Jobs, Action::Parent]) {
+            ListKey::Closed => return,
+            ListKey::Other(Action::Menu) => {
+                if let Some(id) = ids.get(sel.min(last)) {
                     self.jobs.cancel(*id);
                     self.message = Some("Cancelling…".into());
                 }
                 return;
             }
-            Some(Action::Down) => (sel + 1).min(max),
-            Some(Action::Up) => sel.saturating_sub(1),
-            _ => sel,
-        };
+            _ => {}
+        }
         self.overlay = Some(Overlay::Jobs { sel });
     }
 

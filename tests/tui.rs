@@ -451,3 +451,35 @@ fn the_scratch_folders_parent_and_grandparent_hold_only_it() {
         assert_eq!(std::fs::read_dir(up).unwrap().count(), 1, "{}", up.display());
     }
 }
+
+/// The list overlays share their keys: j/k/g/G move within the list (clamped), Esc closes, q quits.
+#[test]
+fn list_overlays_move_close_and_quit_alike() {
+    use files::app::Overlay;
+    let at = |h: &Harness| match &h.app.overlay {
+        Some(Overlay::Menu(m)) => Some((m.sel, m.rows.len() - 1)),
+        Some(Overlay::Settings(v)) => Some((v.sel, files::settings::FAVORITES - 1)),
+        Some(Overlay::Help { scroll }) => Some((*scroll, files::actions::help_lines().len() - 1)),
+        Some(Overlay::Jobs { sel }) => Some((*sel, 0)),
+        _ => None,
+    };
+    for open in [key(KeyCode::Enter), ch(','), ch('?'), ch('T')] {
+        let mut h = harness(sample, "");
+        h.keys([open]);
+        let (_, last) = at(&h).expect("open");
+        h.keys([ch('k')]);
+        assert_eq!(at(&h), Some((0, last)), "k stops at the top");
+        h.keys([ch('j')]);
+        assert_eq!(at(&h), Some((1.min(last), last)));
+        h.keys([ch('G')]);
+        assert_eq!(at(&h), Some((last, last)), "G to the bottom");
+        h.keys([ch('j')]);
+        assert_eq!(at(&h), Some((last, last)), "j stops at the bottom");
+        h.keys([ch('g')]);
+        assert_eq!(at(&h), Some((0, last)), "g to the top");
+        h.keys([key(KeyCode::Esc)]);
+        assert!(h.app.overlay.is_none() && !h.app.quit, "Esc closes");
+        h.keys([open, ch('q')]);
+        assert!(h.app.quit, "q quits");
+    }
+}
