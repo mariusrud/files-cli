@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::{self, Action};
 use crate::app::App;
 use crate::fs::Entry;
+use crate::text::Edit;
 
 /// The sort `t` cycles. Folders always come first; ties fall back to natural name order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -50,15 +51,19 @@ impl Sort {
         matches!(self, Sort::Date | Sort::Size)
     }
 
+    /// Folders stay on top by name and kind, as Finder keeps them; by date they mix in, so the
+    /// newest item leads whatever it is, and by size they go last, having no size of their own.
     fn cmp(self, a: &Entry, b: &Entry) -> Ordering {
+        let folders_first = b.is_dir().cmp(&a.is_dir());
         let by = match self {
-            Sort::Name => Ordering::Equal,
+            Sort::Name => folders_first,
             Sort::Date => b.modified.cmp(&a.modified),
-            Sort::Size if a.is_dir() => Ordering::Equal,
+            // Both folders (the reverse put any folder last) compare by name: a folder's own size is noise.
+            Sort::Size if a.is_dir() || b.is_dir() => folders_first.reverse(),
             Sort::Size => b.size.cmp(&a.size),
-            Sort::Kind => extension(&a.name).cmp(&extension(&b.name)),
+            Sort::Kind => folders_first.then_with(|| extension(&a.name).cmp(&extension(&b.name))),
         };
-        b.is_dir().cmp(&a.is_dir()).then(by).then_with(|| natural(&a.name, &b.name))
+        by.then_with(|| natural(&a.name, &b.name))
     }
 }
 
@@ -168,20 +173,15 @@ impl App {
             KeyCode::Esc => self.clear_filter(),
             KeyCode::Enter => self.filtering = false,
             KeyCode::Up | KeyCode::Down => self.run(if k.code == KeyCode::Up { Action::Up } else { Action::Down }),
-            KeyCode::Backspace => {
-                self.filter.pop();
-                self.refilter();
-            }
-            KeyCode::Char(_) if ctrl => {
-                if actions::lookup(k) == Some(Action::Quit) {
-                    self.quit = true;
+            _ => match self.filter.key(k) {
+                Edit::Changed => self.refilter(),
+                Edit::Moved => {}
+                Edit::Ignored => {
+                    if ctrl && actions::lookup(k) == Some(Action::Quit) {
+                        self.quit = true;
+                    }
                 }
-            }
-            KeyCode::Char(c) => {
-                self.filter.push(c);
-                self.refilter();
-            }
-            _ => {}
+            },
         }
     }
 

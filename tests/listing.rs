@@ -42,22 +42,24 @@ fn sortable(r: &std::path::Path) {
 }
 
 #[test]
-fn t_cycles_the_sort_with_folders_first_and_the_extra_field_following_it() {
+fn t_cycles_the_sort_folders_on_top_only_by_name_and_kind_and_the_extra_field_follows_it() {
     let mut h = harness(sortable, "");
     assert_eq!(rows(&mut h), ["new", "old", "a.txt", "b.md", "c.txt"]);
     assert_eq!(lines(&mut h)[2], "a.txt", "sorted by name: no extra field");
 
     h.keys([ch('t')]);
-    assert_eq!(rows(&mut h), ["new", "old", "b.md", "c.txt", "a.txt"], "date modified, newest first");
+    // By date, as Finder does, folders mix in: the newest item comes first, whatever it is.
+    assert_eq!(rows(&mut h), ["b.md", "new", "c.txt", "a.txt", "old"], "date modified, newest first");
     let l = lines(&mut h);
-    assert!(l[0].starts_with("new/") && l[0].contains("2022-04-"), "a folder's date: {l:?}");
-    assert!(l[2].contains("2023-11-1"), "b.md's date: {l:?}");
+    assert!(l[1].starts_with("new/") && l[1].contains("2022-04-"), "a folder's date: {l:?}");
+    assert!(l[0].contains("2023-11-1"), "b.md's date: {l:?}");
 
     h.keys([ch('t')]);
-    assert_eq!(rows(&mut h), ["new", "old", "a.txt", "c.txt", "b.md"], "size, largest first");
+    // By size, folders have none of their own, so they come last.
+    assert_eq!(rows(&mut h), ["a.txt", "c.txt", "b.md", "new", "old"], "size, largest first");
     let l = lines(&mut h);
-    assert!(l[2].ends_with("300 B") && l[4].ends_with("3 B"), "{l:?}");
-    assert_eq!(l[0], "new/", "a folder has no size");
+    assert!(l[0].ends_with("300 B") && l[2].ends_with("3 B"), "{l:?}");
+    assert_eq!(l[3], "new/", "a folder has no size");
 
     h.keys([ch('t')]);
     assert_eq!(rows(&mut h), ["new", "old", "b.md", "a.txt", "c.txt"], "kind: by extension");

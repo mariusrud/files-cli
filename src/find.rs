@@ -13,6 +13,7 @@ use crate::actions::{self, Action};
 use crate::app::{App, Overlay};
 use crate::fs::Hit;
 use crate::settings;
+use crate::text::Field;
 
 /// The most results a search keeps; the rest are cut, and the view says so.
 pub const MAX: usize = 1000;
@@ -38,7 +39,7 @@ pub struct FindView {
     pub mode: Mode,
     /// The folder open when the find started: what a walk or content search covers.
     pub root: PathBuf,
-    pub query: String,
+    pub query: Field,
     /// Typing the query; otherwise moving through the results.
     pub editing: bool,
     /// `None` until a search has landed.
@@ -49,7 +50,7 @@ pub struct FindView {
 
 impl FindView {
     pub fn new(mode: Mode, root: PathBuf) -> FindView {
-        FindView { mode, root, query: String::new(), editing: true, results: None, sel: 0, searching: false }
+        FindView { mode, root, query: Field::default(), editing: true, results: None, sel: 0, searching: false }
     }
 
     fn found(&self) -> &[Found] {
@@ -61,7 +62,7 @@ impl FindView {
 
     /// A typed absolute or `~` path: Enter goes there rather than searching.
     pub fn is_path(&self) -> bool {
-        self.mode != Mode::Contents && (self.query.starts_with('/') || self.query.starts_with('~'))
+        self.mode != Mode::Contents && (self.query.as_str().starts_with('/') || self.query.as_str().starts_with('~'))
     }
 }
 
@@ -80,17 +81,14 @@ impl App {
         if v.editing {
             match k.code {
                 KeyCode::Esc => return self.stop_search(),
-                KeyCode::Enter if v.is_path() => return self.go_to_path(&v.query),
-                KeyCode::Enter if !v.query.trim().is_empty() => {
+                KeyCode::Enter if v.is_path() => return self.go_to_path(v.query.as_str()),
+                KeyCode::Enter if !v.query.as_str().trim().is_empty() => {
                     v.editing = false;
                     self.search(&mut v);
                 }
-                KeyCode::Backspace => {
-                    v.query.pop();
+                _ => {
+                    v.query.key(k);
                 }
-                KeyCode::Char('u') if ctrl => v.query.clear(),
-                KeyCode::Char(c) if !ctrl => v.query.push(c),
-                _ => {}
             }
             self.overlay = Some(Overlay::Find(v));
             return;

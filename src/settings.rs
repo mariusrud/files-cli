@@ -12,6 +12,7 @@ use crate::actions::Action;
 use crate::app::{App, ListKey, Overlay};
 use crate::fs::Fs;
 use crate::listing::natural;
+use crate::text::Field;
 
 /// Favorites `1`–`9`.
 pub const FAVORITES: usize = 9;
@@ -117,7 +118,7 @@ pub fn resolve(fs: &dyn Fs, favorite: &str) -> Option<PathBuf> {
 /// The settings page: the highlighted row (favorite `sel + 1`) and the text being typed into it.
 pub struct SettingsView {
     pub sel: usize,
-    pub editing: Option<String>,
+    pub editing: Option<Field>,
 }
 
 impl App {
@@ -130,22 +131,19 @@ impl App {
                 KeyCode::Esc => v.editing = None,
                 KeyCode::Enter => {
                     let value = v.editing.take().unwrap_or_default();
-                    self.settings.set_favorite(v.sel + 1, &value);
+                    self.settings.set_favorite(v.sel + 1, value.as_str());
                     self.message = Some(match self.settings.save_to(&self.settings_path) {
                         Ok(()) => "Saved".into(),
                         Err(e) => format!("Saving settings: {e:#}"),
                     });
                 }
-                KeyCode::Backspace => {
-                    buf.pop();
-                }
-                KeyCode::Char('u') if ctrl => buf.clear(),
                 KeyCode::Char('c' | 'q') if ctrl => {
                     self.quit = true;
                     return;
                 }
-                KeyCode::Char(c) if !ctrl => buf.push(c),
-                _ => {}
+                _ => {
+                    buf.key(k);
+                }
             }
             self.overlay = Some(Overlay::Settings(v));
             return;
@@ -153,7 +151,7 @@ impl App {
         match self.list_key(k, &mut v.sel, FAVORITES - 1, &[Action::Settings, Action::Parent]) {
             ListKey::Closed => return,
             ListKey::Other(Action::Menu | Action::Enter) => {
-                v.editing = Some(self.settings.favorite(v.sel + 1).to_string())
+                v.editing = Some(Field::new(self.settings.favorite(v.sel + 1)))
             }
             _ => {}
         }

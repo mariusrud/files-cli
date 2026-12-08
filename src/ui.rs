@@ -117,7 +117,7 @@ fn column(f: &mut Frame, app: &mut App, dir: &Path, area: Rect, sel: Option<usiz
     let inner = Rect { width: area.width.saturating_sub(1), ..area };
     if let Some(mut lines) = notice(app.listing(dir)) {
         if focus && !app.filter.is_empty() && lines == ["empty"] {
-            lines = vec![format!("no match for /{}", app.filter)];
+            lines = vec![format!("no match for /{}", app.filter.as_str())];
         }
         let style = if matches!(app.listing(dir), Some(Listing::Failed(_))) { WARN } else { DIM };
         let text: Vec<Line> = lines.into_iter().map(|l| Line::from(l).fg(style)).collect();
@@ -322,9 +322,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) -> Option<Position> {
     let mut cursor = None;
     if app.filtering || !app.filter.is_empty() {
         spans.push(Span::from("  /"));
-        spans.push(Span::from(app.filter.clone()).bold());
+        let w = spans.iter().map(|s| s.content.width()).sum::<usize>() + app.filter.before().width();
+        spans.push(Span::from(app.filter.as_str().to_string()).bold());
         if app.filtering {
-            let w: usize = spans.iter().map(|s| s.content.width()).sum();
             cursor = Some(Position::new(area.x + w.min(area.width as usize) as u16, area.y));
         }
     }
@@ -443,20 +443,28 @@ fn draw_settings(f: &mut Frame, app: &App, v: &SettingsView, area: Rect) -> Opti
     let mut cursor = None;
     for n in 1..=settings::FAVORITES {
         let sel = v.sel + 1 == n;
-        let (mark, value, style) = match (&v.editing, sel) {
-            (Some(buf), true) => ("", buf.as_str(), Style::new()),
-            _ => match app.settings.favorite(n) {
-                "" => ("", "(none)", Style::new().fg(DIM)),
-                fav if settings::resolve(app.fs.as_ref(), fav).is_none() => ("missing  ", fav, Style::new().fg(DIM)),
-                fav => ("", fav, Style::new()),
-            },
+        // A long path keeps its end, the folder's own name; one being edited scrolls to its cursor.
+        let lead = format!(" {n}  ");
+        let room = (inner.width as usize).saturating_sub(lead.width() + 1);
+        let (text, style, at) = match (&v.editing, sel) {
+            (Some(buf), true) => {
+                let (shown, col) = buf.view(room);
+                (format!("{lead}{shown}"), Style::new(), lead.width() + col)
+            }
+            _ => {
+                let (mark, value, style) = match app.settings.favorite(n) {
+                    "" => ("", "(none)", Style::new().fg(DIM)),
+                    fav if settings::resolve(app.fs.as_ref(), fav).is_none() => {
+                        ("missing  ", fav, Style::new().fg(DIM))
+                    }
+                    fav => ("", fav, Style::new()),
+                };
+                let value = truncate_left(value, room.saturating_sub(mark.width()));
+                (format!("{lead}{mark}{value}"), style, 0)
+            }
         };
-        // A long path keeps its end, the folder's own name.
-        let room = (inner.width as usize).saturating_sub(5 + mark.width());
-        let text = format!(" {n}  {mark}{}", truncate_left(value, room));
         if sel {
-            let x = if v.editing.is_some() { text.width() } else { 0 };
-            cursor = Some(Position::new(inner.x + x.min(inner.width as usize) as u16, inner.y + lines.len() as u16));
+            cursor = Some(Position::new(inner.x + at.min(inner.width as usize) as u16, inner.y + lines.len() as u16));
         }
         let style = if sel && v.editing.is_none() { style.add_modifier(Modifier::REVERSED) } else { style };
         lines.push(Line::from(Span::styled(text, style)));
@@ -484,9 +492,9 @@ fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> 
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let prompt = format!(" > {}", v.query);
-    let mut lines = vec![Line::from(prompt.clone()).bold()];
     let iw = inner.width as usize;
+    let (query, col) = v.query.view(iw.saturating_sub(3));
+    let mut lines = vec![Line::from(format!(" > {query}")).bold()];
     let room = (inner.height as usize).saturating_sub(2);
     match &v.results {
         _ if v.searching => lines.push(Line::from(" searching…").fg(DIM)),
@@ -514,7 +522,7 @@ fn draw_find(f: &mut Frame, v: &find::FindView, area: Rect) -> Option<Position> 
     }
     f.render_widget(Paragraph::new(lines), inner);
     if v.editing {
-        Some(Position::new(inner.x + prompt.width().min(iw) as u16, inner.y))
+        Some(Position::new(inner.x + (3 + col).min(iw) as u16, inner.y))
     } else {
         let off = (v.sel + 1).saturating_sub(room);
         Some(Position::new(inner.x, inner.y + 2 + (v.sel - off) as u16))
@@ -582,9 +590,7 @@ fn draw_prompt(f: &mut Frame, v: &PromptView, area: Rect) -> Option<Position> {
     let block = Block::default().borders(Borders::ALL).title(format!(" {} ", v.title));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let text = format!(" {}", v.text);
-    let shown = truncate_left(&text, inner.width.saturating_sub(1) as usize);
-    let x = shown.width().min(inner.width as usize) as u16;
-    f.render_widget(Paragraph::new(Line::from(shown)), inner);
-    Some(Position::new(inner.x + x, inner.y))
+    let (shown, col) = v.text.view(inner.width.saturating_sub(1) as usize);
+    f.render_widget(Paragraph::new(Line::from(format!(" {shown}"))), inner);
+    Some(Position::new(inner.x + (1 + col).min(inner.width as usize) as u16, inner.y))
 }

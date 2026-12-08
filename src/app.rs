@@ -32,6 +32,7 @@ use crate::preview::{self, Look};
 use crate::selection::Selection;
 use crate::settings::{self, Settings, SettingsView};
 use crate::state::{State, tilde};
+use crate::text::Field;
 
 pub enum Listing {
     Loading,
@@ -120,7 +121,7 @@ pub struct App {
     forward: Vec<PathBuf>,
     pub overlay: Option<Overlay>,
     /// The `/` filter on the open folder; `filtering` while it is being typed.
-    pub filter: String,
+    pub filter: Field,
     pub filtering: bool,
     pub message: Option<String>,
     pub selection: Selection,
@@ -194,7 +195,7 @@ impl App {
             back: vec![],
             forward: vec![],
             overlay: None,
-            filter: String::new(),
+            filter: Field::default(),
             filtering: false,
             message: None,
             selection: Selection::default(),
@@ -552,7 +553,7 @@ impl App {
         let Some((_, raw)) = self.raw.get(dir) else { return };
         let mut v = listing::prepare(raw.clone(), self.state.sort, self.state.show_hidden);
         if self.filtered(dir) {
-            v.retain(|e| listing::matches(&e.name, &self.filter));
+            v.retain(|e| listing::matches(&e.name, self.filter.as_str()));
         }
         self.listings.insert(dir.to_path_buf(), Listing::Ready(v));
     }
@@ -748,7 +749,7 @@ impl App {
         self.searching = true;
         (v.searching, v.results, v.sel) = (true, None, 0);
         let (fs, tx, stop, n) = (self.fs.clone(), self.tx.clone(), self.search_stop.clone(), self.search_gen);
-        let (mode, root, q) = (v.mode, v.root.clone(), v.query.trim().to_string());
+        let (mode, root, q) = (v.mode, v.root.clone(), v.query.as_str().trim().to_string());
         std::thread::spawn(move || {
             let named = |v: Vec<PathBuf>| v.into_iter().map(|path| Found { path, line: None }).collect();
             let found = match mode {

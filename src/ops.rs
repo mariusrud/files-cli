@@ -14,6 +14,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::actions::{self, Action};
 use crate::app::{App, Overlay};
 use crate::jobs::{Answer, Job, Resolution};
+use crate::text::Field;
 
 /// A name clash a job is waiting on.
 pub struct Question {
@@ -43,7 +44,7 @@ pub struct ConfirmView {
 pub struct PromptView {
     pub path: PathBuf,
     pub title: String,
-    pub text: String,
+    pub text: Field,
 }
 
 impl ConfirmView {
@@ -155,7 +156,7 @@ impl App {
     pub(crate) fn rename_ask(&mut self, path: Option<PathBuf>) {
         let Some(path) = path.or_else(|| self.one_target("Rename")) else { return };
         let text = name(&path);
-        self.overlay = Some(Overlay::Prompt(PromptView { path, title: "Rename".into(), text }));
+        self.overlay = Some(Overlay::Prompt(PromptView { path, title: "Rename".into(), text: Field::new(text) }));
     }
 
     /// `n` / New file: makes "untitled folder" (or "untitled") in the folder you're in, then
@@ -173,7 +174,7 @@ impl App {
         }
         self.show_named(&path);
         let title = if folder { "New folder" } else { "New file" }.into();
-        self.overlay = Some(Overlay::Prompt(PromptView { text: name(&path), path, title }));
+        self.overlay = Some(Overlay::Prompt(PromptView { text: Field::new(name(&path)), path, title }));
     }
 
     /// Highlights `path` in its folder once the folder lists afresh.
@@ -189,7 +190,6 @@ impl App {
             self.quit = true;
             return;
         }
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Esc => return,
             KeyCode::Enter => {
@@ -197,12 +197,9 @@ impl App {
                     return;
                 }
             }
-            KeyCode::Backspace => {
-                v.text.pop();
+            _ => {
+                v.text.key(k);
             }
-            KeyCode::Char('u') if ctrl => v.text.clear(),
-            KeyCode::Char(c) if !ctrl => v.text.push(c),
-            _ => {}
         }
         self.overlay = Some(Overlay::Prompt(v));
     }
@@ -210,7 +207,7 @@ impl App {
     /// Renames the prompt's item to its text. False keeps the prompt open (a name taken or not
     /// allowed), with the status line saying why.
     fn rename_to(&mut self, v: &PromptView) -> bool {
-        let new = v.text.trim();
+        let new = v.text.as_str().trim();
         let old = name(&v.path);
         if new.is_empty() || new == old {
             return true;

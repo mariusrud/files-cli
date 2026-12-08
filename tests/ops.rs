@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The status line, on a screen wide enough for the temp folder's long path.
 fn status(h: &mut Harness) -> String {
@@ -71,6 +71,22 @@ fn r_renames_in_place_and_refuses_a_multi_selection() {
     h.keys([ch('g'), ch(' '), ch(' '), ch('r')]);
     assert!(status(&mut h).contains("Rename works on one item: 2 are selected"), "{}", status(&mut h));
     assert!(!h.screen().contains("┌ Rename"), "no prompt");
+}
+
+#[test]
+fn rename_edits_inside_the_name_with_option_and_cmd_arrows() {
+    let alt = |c| KeyEvent::new(c, KeyModifiers::ALT);
+    let cmd = |c| KeyEvent::new(c, KeyModifiers::SUPER);
+    let mut h = harness(|r| tree(r, &["2026-11-27_GigLive_Reel3_v2.mp4"]), "");
+    h.keys([ch('r')]);
+    // Option-Left three times lands before "Reel3"; Option-Right after it; fix the 3 to a 4.
+    let l = alt(KeyCode::Left);
+    h.keys([l, l, l, alt(KeyCode::Right), key(KeyCode::Backspace), ch('4')]);
+    // Cmd-Left, then type in front of the date.
+    h.keys([cmd(KeyCode::Left), ch('x'), ch('_')]);
+    // Cmd-Right, Option-Backspace takes "mp4", then "mov".
+    h.keys([cmd(KeyCode::Right), alt(KeyCode::Backspace)]).keys(typed("mov")).keys([key(KeyCode::Enter)]);
+    assert_eq!(h.names(""), ["x_2026-11-27_GigLive_Reel4_v2.mov"]);
 }
 
 #[test]
