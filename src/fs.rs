@@ -7,6 +7,7 @@ use std::io::{self, Read};
 use std::os::macos::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -211,6 +212,73 @@ pub trait Fs: Send + Sync {
     fn trash(&self, paths: &[PathBuf]) -> anyhow::Result<()>;
     /// Puts text on the macOS pasteboard.
     fn set_pasteboard(&self, text: &str) -> anyhow::Result<()>;
+    /// Watches folders for changes made by anyone, reporting to `changed` from its own thread.
+    fn watch(&self, changed: Changed) -> anyhow::Result<Box<dyn Watch>>;
+}
+
+/// What a watch reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// These paths changed: created, removed, renamed, written, or their cloud state.
+    Paths(Vec<PathBuf>),
+    /// The watch now covers exactly these folders. A change to one between its listing and this
+    /// went unseen.
+    Watching(Vec<PathBuf>),
+    /// The watch lost track (FSEvents dropped events): list everything watched again.
+    Lost,
+}
+
+pub type Changed = Arc<dyn Fn(Change) + Send + Sync>;
+
+/// A running watch; dropping it stops it.
+pub trait Watch: Send {
+    /// Watches exactly these folders (each without its subfolders), dropping the others. Returns
+    /// at once: the watch moves on its own thread, then reports `Change::Watching`.
+    fn set(&mut self, dirs: &[PathBuf]);
+}
+
+/// `notify`'s FSEvents watcher, run on its own thread: moving it restarts the FSEvents stream,
+/// too slow for key repeat. FSEvents also reports a cloud file's download and remove-download
+/// (ticket 01); a change arriving from the cloud is untested, so `R` stays the backstop.
+struct FsEvents {
+    to: std::sync::mpsc::Sender<Vec<PathBuf>>,
+}
+
+impl Watch for FsEvents {
+    fn set(&mut self, dirs: &[PathBuf]) {
+        let _ = self.to.send(dirs.to_vec());
+    }
+}
+
+/// The watch's thread: takes the latest set of folders asked for, moves the watch to it, and
+/// says so. Ends when the app drops its `FsEvents`.
+fn move_watch(
+    mut watcher: notify::RecommendedWatcher,
+    asks: std::sync::mpsc::Receiver<Vec<PathBuf>>,
+    changed: Changed,
+) {
+    use notify::{PathOp, Watcher as _};
+    let mut now: Vec<PathBuf> = vec![];
+    while let Ok(mut dirs) = asks.recv() {
+        while let Ok(later) = asks.try_recv() {
+            dirs = later;
+        }
+        let mut ops: Vec<PathOp> =
+            now.iter().filter(|d| !dirs.contains(d)).map(|d| PathOp::unwatch(d.clone())).collect();
+        let added: Vec<PathBuf> = dirs.iter().filter(|d| !now.contains(d)).cloned().collect();
+        ops.extend(added.iter().map(|d| PathOp::watch_non_recursive(d.clone())));
+        // One stream restart for the lot. A path that fails (it vanished) is skipped and the rest
+        // go on: its parent's watch reports the loss.
+        while !ops.is_empty() {
+            match watcher.update_paths(ops) {
+                Ok(()) => break,
+                Err(e) if e.origin.is_some() => ops = e.remaining,
+                Err(_) => break,
+            }
+        }
+        now = dirs;
+        changed(Change::Watching(now.clone()));
+    }
 }
 
 /// Every temp name a job writes starts with this, so a cleanup never touches anything else.
@@ -381,6 +449,20 @@ impl Fs for LocalFs {
         child.stdin.take().expect("piped").write_all(text.as_bytes())?;
         child.wait()?;
         Ok(())
+    }
+
+    fn watch(&self, changed: Changed) -> anyhow::Result<Box<dyn Watch>> {
+        use notify::EventKind;
+        let report = changed.clone();
+        let watcher = notify::recommended_watcher(move |r: notify::Result<notify::Event>| match r {
+            Ok(e) if e.need_rescan() => report(Change::Lost),
+            Ok(e) if matches!(e.kind, EventKind::Access(_)) => {}
+            Ok(e) => report(Change::Paths(e.paths)),
+            Err(_) => report(Change::Lost),
+        })?;
+        let (to, asks) = std::sync::mpsc::channel();
+        std::thread::spawn(move || move_watch(watcher, asks, changed));
+        Ok(Box::new(FsEvents { to }))
     }
 
     fn meta(&self, path: &Path) -> io::Result<Meta> {

@@ -174,16 +174,9 @@ fn an_ordinary_permission_denial_says_so() {
     assert!(!s.contains("Full Disk Access"), "{s}");
 }
 
+/// The open folder vanishing on its own: `tests/refresh.rs`.
 #[test]
-fn a_vanished_folder_falls_back_to_its_nearest_parent() {
-    let mut h = harness(sample, "alpha/inner");
-    std::fs::remove_dir_all(h.root.join("alpha")).unwrap();
-    h.app.check_gone();
-    h.app.wait();
-    assert_eq!(h.at(), "");
-    let s = h.screen();
-    assert!(s.contains("is gone"), "{s}");
-    // History leading into a vanished folder lands on its parent too.
+fn history_leading_into_a_vanished_folder_lands_on_its_parent() {
     let mut h = harness(sample, "");
     h.keys([ch('l'), ch('h')]);
     std::fs::remove_dir_all(h.root.join("alpha")).unwrap();
@@ -234,11 +227,14 @@ fn ten_thousand_entries_list_in_under_200_ms() {
         },
         "",
     );
+    // Timed until the rows show: the watch's confirming listing (`App::now_watching`) follows in
+    // the background.
     let t = Instant::now();
-    h.keys([ch('l')]);
+    h.keys_now([ch('l')]);
+    h.until("the 10,000 rows", |h| h.app.entries(&h.app.cwd).len() == 10_000);
     let took = t.elapsed();
-    assert_eq!(h.app.entries(&h.app.cwd).len(), 10_000);
     assert!(took < Duration::from_millis(200), "took {took:?}");
+    h.app.wait();
     // Moving through it keeps up: a thousand key presses, drawn each time, well within key repeat.
     let t = Instant::now();
     for _ in 0..100 {
