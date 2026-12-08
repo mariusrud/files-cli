@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 # The shared toolkit, and through it the one ratatui and crossterm (ADR 2026-12-07_tui-story-shared-crate).
-tui-story = { path = "/Users/me/Developer/tui-story-ticket-04-gaps" }
+tui-story = { path = "/Users/me/Developer/tui-story" }
 anyhow = "1"
 chrono = "0.4.45"
 clap = { version = "4", features = ["derive"] }
@@ -23,5 +23,5 @@ ignore = "0.4"
 notify = "9"
 
 [dev-dependencies]
-tui-story = { path = "/Users/me/Developer/tui-story-ticket-04-gaps", features = ["testing"] }
+tui-story = { path = "/Users/me/Developer/tui-story", features = ["testing"] }
 tempfile = "3"
