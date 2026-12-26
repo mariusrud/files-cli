@@ -12,7 +12,7 @@ use files::state::State;
 
 /// A Finder for the terminal.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), env!("FILES_COMMIT")))]
 struct Cli {
     /// Where to open (default: the current directory).
     path: Option<PathBuf>,
