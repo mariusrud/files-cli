@@ -144,7 +144,9 @@ fn a_cloud_placeholder_is_never_read() {
     h.fakes.dataless.lock().unwrap().clear();
     let mut h = h.restart("Drive/b.rs");
     assert!(h.screen().contains("fn secret"));
-    assert_eq!(*h.fakes.reads.lock().unwrap(), vec![h.root.join("Drive/b.rs")]);
+    // Once more when the watch is live, which it may be only after this.
+    let reads = h.fakes.reads.lock().unwrap();
+    assert!(!reads.is_empty() && reads.iter().all(|read| *read == h.root.join("Drive/b.rs")), "{reads:?}");
 }
 
 /// Story 21 for folders: an online-only folder is neither listed for the preview nor entered.
