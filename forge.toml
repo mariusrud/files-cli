@@ -7,8 +7,6 @@ test_files = [
 flow = "three-stage"
 # given with --lands-on
 lands_on = "integration/*"
-# Forge records what it would decide and decides nothing.
-watch = true
 
 [commands]
 test = [
